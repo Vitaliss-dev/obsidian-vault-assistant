@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-idea_bot}
+      POSTGRES_USER: ${POSTGRES_USER:-idea_bot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -q -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  bot:
+    profiles: [bot]
+    build:
+      context: .
+      args:
+        BOT_UID: ${BOT_UID:-10001}
+        BOT_GID: ${BOT_GID:-10001}
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:-}
+      OBSIDIAN_VAULT_PATH: /vault
+      OBSIDIAN_HOST_VAULT_PATH: ${OBSIDIAN_VAULT_PATH:-}
+      OBSIDIAN_IDEAS_SUBDIR: ${OBSIDIAN_IDEAS_SUBDIR:-}
+      WHISPER_MODEL_DIR: /models/whisper
+      OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b-instruct}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql://postgres:5432}
+      PGDATABASE: ${POSTGRES_DB:-idea_bot}
+      PGUSER: ${POSTGRES_USER:-idea_bot}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - type: bind
+        source: ${OBSIDIAN_VAULT_PATH:-./.state/obsidian}
+        target: /vault
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${WHISPER_MODEL_DIR:-./.state/asr/models/small}
+        target: /models/whisper
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  postgres_data:
