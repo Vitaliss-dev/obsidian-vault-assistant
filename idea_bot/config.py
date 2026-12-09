@@ -1,7 +1,9 @@
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
+from httpx import InvalidURL, URL
 from psycopg import Error
 from psycopg.conninfo import conninfo_to_dict
 
@@ -9,6 +11,19 @@ from psycopg.conninfo import conninfo_to_dict
 _DEFAULT_WHISPER_MODEL_DIR = Path(".state/asr/models/small")
 _DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 _DEFAULT_OLLAMA_MODEL = "qwen3:4b-instruct"
+_DEFAULT_OLLAMA_EMBEDDING_MODEL = "qwen3-embedding:0.6b"
+_DEFAULT_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small"
+_DEFAULT_OPENAI_EMBEDDING_BASE_URL = "https://api.openai.com/v1"
+
+
+@dataclass(frozen=True, slots=True)
+class EmbeddingSettings:
+    """Настройки выбранного провайдера эмбеддингов."""
+
+    provider: Literal["ollama", "openai"] = "ollama"
+    model: str = _DEFAULT_OLLAMA_EMBEDDING_MODEL
+    api_base_url: str = _DEFAULT_OPENAI_EMBEDDING_BASE_URL
+    api_key: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +38,7 @@ class Settings:
     whisper_model_directory: Path = _DEFAULT_WHISPER_MODEL_DIR
     ollama_base_url: str = _DEFAULT_OLLAMA_BASE_URL
     ollama_model: str = _DEFAULT_OLLAMA_MODEL
+    embeddings: EmbeddingSettings = field(default_factory=EmbeddingSettings)
 
 
 def load_settings() -> Settings:
@@ -63,6 +79,7 @@ def load_settings() -> Settings:
         whisper_model_directory,
         ollama_base_url=load_ollama_base_url(),
         ollama_model=os.environ.get("OLLAMA_MODEL", "").strip() or _DEFAULT_OLLAMA_MODEL,
+        embeddings=load_embedding_settings(),
     )
 
 
@@ -81,6 +98,29 @@ def load_database_url() -> str:
 def load_ollama_base_url() -> str:
     """Возвращает настроенный адрес Ollama или локальный адрес по умолчанию."""
     return os.environ.get("OLLAMA_BASE_URL", "").strip() or _DEFAULT_OLLAMA_BASE_URL
+
+
+def load_embedding_settings() -> EmbeddingSettings:
+    """Выбирает локальную модель или читает настройки явно разрешённого OpenAI API."""
+    provider = os.environ.get("EMBEDDING_PROVIDER", "").strip().lower() or "ollama"
+    if provider == "ollama":
+        model = os.environ.get("OLLAMA_EMBEDDING_MODEL", "").strip()
+        return EmbeddingSettings(model=model or _DEFAULT_OLLAMA_EMBEDDING_MODEL)
+    if provider != "openai":
+        raise ValueError("В EMBEDDING_PROVIDER укажите ollama или openai.")
+
+    api_key = _required_env("OPENAI_API_KEY")
+    if any(not "!" <= char <= "~" for char in api_key):
+        raise ValueError("Проверьте значение OPENAI_API_KEY.")
+    base_url = os.environ.get("OPENAI_EMBEDDING_BASE_URL", "").strip() or _DEFAULT_OPENAI_EMBEDDING_BASE_URL
+    try:
+        address = URL(base_url)
+        if address.scheme != "https" or not address.host or address.userinfo or address.query or address.fragment:
+            raise InvalidURL("Некорректный адрес OpenAI API.")
+    except InvalidURL:
+        raise ValueError("В OPENAI_EMBEDDING_BASE_URL укажите HTTPS-адрес API без учётных данных.") from None
+    model = os.environ.get("OPENAI_EMBEDDING_MODEL", "").strip() or _DEFAULT_OPENAI_EMBEDDING_MODEL
+    return EmbeddingSettings(provider="openai", model=model, api_base_url=str(address).rstrip("/"), api_key=api_key)
 
 
 def load_host_vault_path() -> Path | None:

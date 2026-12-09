@@ -1,8 +1,9 @@
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol, Required, TypedDict, cast
+from typing import Literal, NotRequired, Protocol, Required, TypedDict, cast
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from psycopg import Error
 
 from idea_bot.services.drafts import Draft
+from idea_bot.services.note_search import NoteSearchResult, SearchRequest
 from idea_bot.services.save_idea import IdeaRepository, TitleGenerator, save_idea
 
 
@@ -39,6 +41,34 @@ _EMPTY_EDIT_COMMAND = re.compile(
     r"(?:\s+(?:мою\s+идею|текст|это))?[\s.!?:…]*",
     re.IGNORECASE,
 )
+_SEARCH_COMMAND = re.compile(
+    r"\A\s*(?:/search(?:@[a-z\d_]+)?(?=\s|$)\s*|"
+    r"(?:найди|поищи|поищите|найдите)\s+в\s+"
+    r"(?:obsidian|обсидиане|моих\s+заметках|заметках)(?=$|[\s:,.!?…—–-])[\s:,.!?…—–-]*)"
+    r"(?P<query>.*)\Z", re.IGNORECASE | re.DOTALL,
+)
+_HISTORY_QUESTION = re.compile(
+    r"\A\s*(?:а\s+)?я\s+(?:это\s+)?уже\s+"
+    r"(?:делал[аи]?|пробовал[аи]?|обсуждал[аи]?|записывал[аи]?)\b(?P<topic>[^?]*)\?\s*\Z",
+    re.IGNORECASE,
+)
+_VAGUE_SEARCH_TOPIC = re.compile(
+    r"(?:(?:это|такое)|(?:(?:что|чего)[- ](?:то|нибудь)\s+)?похож(?:ее|его)|"
+    r"(?:(?:что|чего)[- ](?:то|нибудь)\s+)?подобн(?:ое|ого))?", re.IGNORECASE,
+)
+_NOTE_REFERENCE = re.compile(r"\b(?:obsidian|обсидиан\w*|дневник\w*|заметк\w*|записи|записей)\b", re.IGNORECASE)
+_SEARCH_VERB = re.compile(r"\b(?:найди(?:те)?|поищи(?:те)?|посмотри(?:те)?|проверь(?:те)?|напомни(?:те)?)\b", re.IGNORECASE)
+_PERSONAL_REFERENCE = re.compile(r"\b(?:я|мы|у меня|у нас|мои|моих|моём|свои|своих)\b", re.IGNORECASE)
+_PAST_REFERENCE = re.compile(
+    r"\b(?:вчера|позавчера|раньше|уже|был[аио]?|делал[аи]?|пробовал[аи]?|записывал[аи]?|"
+    r"последний\s+раз|(?:общал|встречал|переписывал|видел)(?:ся|ась|ись)|"
+    r"(?:обсуждал|говорил|писал|видел)[аи]?|на\s+прошлой\s+неделе|в\s+прошлом\s+месяце)\b",
+    re.IGNORECASE,
+)
+_QUESTION_START = re.compile(
+    r"\A\s*(?:а\s+)?(?:как\w*|когда|где|что|кто|кого|кому|с\s+кем|о\s+ч[её]м|"
+    r"сколько|почему|зачем|есть\s+ли)\b", re.IGNORECASE,
+)
 _SAVE_VERB = re.compile(
     r"\b(?:запиш(?:и|ите)|записать|сохран(?:и|ите|ить)|созда(?:й|йте|ть)|"
     r"завед(?:и|ите)|завести|добав(?:ь|ьте|ить)|оформ(?:и|ите|ить)|сдела(?:й|йте|ть)|"
@@ -64,8 +94,8 @@ _CANCEL_SAVE_COMMAND = re.compile(
 )
 _SEPARATORS = " \t\r\n:;,.!?…-–—«»„“”\"'()"
 
-IdeaIntent = Literal["save", "idea", "edit", "clarify", "unclear", "other"]
-ReplyKind = Literal["saved", "draft", "question", "ignore", "unavailable"]
+IdeaIntent = Literal["save", "idea", "edit", "clarify", "unclear", "other", "search"]
+ReplyKind = Literal["saved", "draft", "question", "ignore", "unavailable", "search"]
 
 
 class IntentRequest(BaseModel):
@@ -121,6 +151,7 @@ class IdeaInput(TypedDict):
     text: str
     source_id: str
     from_voice: bool
+    quoted_text: NotRequired[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +162,7 @@ class IdeaReply:
     text: str = ""
     path: Path | None = None
     draft: Draft | None = None
+    search: NoteSearchResult | None = None
 
 
 class _ReplyData(TypedDict, total=False):
@@ -141,6 +173,7 @@ class _ReplyData(TypedDict, total=False):
     filename: str
     original: str
     revision: str | None
+    search: dict[str, object]
 
 
 class _ReplyContext(TypedDict):
@@ -169,6 +202,7 @@ class _DecisionData(TypedDict):
     intent: IdeaIntent
     idea_text: str | None
     question: str | None
+    query: NotRequired[str]
 
 
 class _IdeaState(_GraphInput, total=False):
@@ -204,15 +238,31 @@ def _explicit_save_request(request: str) -> bool:
     )
 
 
+def explicit_search_query(text: str) -> str | None:
+    """Возвращает тему команды, пустую строку для запроса без темы или None."""
+    command = _SEARCH_COMMAND.fullmatch(text)
+    if command is not None:
+        return command["query"].strip()
+    history = _HISTORY_QUESTION.fullmatch(text)
+    if history is not None:
+        return "" if _VAGUE_SEARCH_TOPIC.fullmatch(history["topic"].strip()) else text.strip()
+    if _QUESTION_START.match(text) and _PERSONAL_REFERENCE.search(text) and _PAST_REFERENCE.search(text):
+        return text.strip()
+    return None
+
+
 class IdeaWorkflow:
     """Маршрутизирует текст и расшифровку через один граф LangGraph."""
 
     def __init__(
-        self, repository: IdeaRepository, model: IdeaModel, *, checkpointer: BaseCheckpointSaver | None = None
+        self, repository: IdeaRepository, model: IdeaModel, *,
+        checkpointer: BaseCheckpointSaver | None = None,
+        search: Callable[[SearchRequest], NoteSearchResult] | None = None,
     ) -> None:
         """Собирает граф и при наличии подключает хранилище контрольных точек."""
         self._repository = repository
         self._model = model
+        self._search_notes = search
         self._persistent = checkpointer is not None
         builder = StateGraph(_IdeaState, input_schema=_GraphInput, output_schema=_IdeaOutput)
         builder.add_node("classify", self._classify)
@@ -222,6 +272,7 @@ class IdeaWorkflow:
         builder.add_node("clarify", self._clarify)
         builder.add_node("ignore", self._ignore)
         builder.add_node("followup", self._followup)
+        builder.add_node("search", self._search)
         builder.add_conditional_edges(START, self._entry)
         builder.add_conditional_edges(
             "classify",
@@ -233,9 +284,10 @@ class IdeaWorkflow:
                 "edit": "edit",
                 "clarify": "clarify",
                 "other": "ignore",
+                "search": "search",
             },
         )
-        for node in ("save", "draft", "edit", "clarify", "ignore", "followup"):
+        for node in ("save", "draft", "edit", "clarify", "ignore", "followup", "search"):
             builder.add_edge(node, END)
         self._graph = builder.compile(checkpointer=checkpointer)
 
@@ -299,7 +351,9 @@ class IdeaWorkflow:
     @staticmethod
     def _entry(state: _IdeaState) -> Literal["classify", "followup"]:
         """Использует контекст только для ответа на известный вопрос или черновик."""
-        return "followup" if "previous" in state else "classify"
+        if "previous" in state and explicit_search_query(state["text"]) is None:
+            return "followup"
+        return "classify"
 
     @staticmethod
     def _reply(state: _IdeaState) -> IdeaReply:
@@ -314,11 +368,16 @@ class IdeaWorkflow:
                 revision=data.get("revision"),
             )
         filename = data.get("filename")
-        return IdeaReply(data["kind"], data.get("text", ""), Path(filename) if filename else None, draft)
+        search = NoteSearchResult.model_validate(data["search"]) if "search" in data else None
+        return IdeaReply(data["kind"], data.get("text", ""), Path(filename) if filename else None, draft, search)
 
     def _classify(self, state: _IdeaState) -> dict[str, _DecisionData]:
         """Хранит проверенное решение без привязки к формату сериализации модели."""
-        return {"decision": cast(_DecisionData, self._decide(state).model_dump())}
+        decision = cast(_DecisionData, self._decide(state).model_dump())
+        if decision["intent"] == "search":
+            query = explicit_search_query(state["text"])
+            decision["query"] = state["text"].strip() if query is None else query
+        return {"decision": decision}
 
     def _decide(self, state: _IdeaState) -> IntentDecision:
         """Распознаёт точную команду сразу и передаёт остальные фразы модели."""
@@ -340,14 +399,16 @@ class IdeaWorkflow:
         edit = _EDIT_COMMAND.match(text)
         if edit is not None:
             return IntentDecision(intent="edit", idea_text=edit["idea"])
+        if explicit_search_query(text) is not None:
+            return IntentDecision(intent="search")
         if not text.strip():
             return IntentDecision(intent="other")
 
         try:
             decision = self._model.classify(IntentRequest(text=text))
         except IntentModelError as error:
-            _LOGGER.warning("Показываю черновик. %s", error)
-            return IntentDecision(intent="unclear")
+            _LOGGER.warning("Не удалось определить намерение. %s", error)
+            return IntentDecision(intent="other" if _QUESTION_START.match(text) else "unclear")
 
         if decision.intent == "save":
             source = _source_and_request(text, decision.idea_text)
@@ -361,6 +422,14 @@ class IdeaWorkflow:
                 decision = IntentDecision(intent="clarify", question="Какой текст нужно отредактировать?")
             else:
                 decision = decision.model_copy(update={"idea_text": source[0]})
+        elif decision.intent == "search":
+            question = text.rstrip().endswith("?") or _QUESTION_START.match(text)
+            addresses_notes = _NOTE_REFERENCE.search(text)
+            own_history = _PERSONAL_REFERENCE.search(text) and _PAST_REFERENCE.search(text)
+            if not (addresses_notes and _SEARCH_VERB.search(text) or question and (addresses_notes or own_history)):
+                decision = IntentDecision(intent="other" if question else "unclear")
+        if decision.intent in ("idea", "unclear") and _QUESTION_START.match(text):
+            return IntentDecision(intent="other")
         return decision
 
     @staticmethod
@@ -380,6 +449,21 @@ class IdeaWorkflow:
             title_generator=self._model,
         )
         return {"reply": {"kind": "saved", "filename": str(path)}}
+
+    def _search(self, state: _IdeaState) -> _IdeaOutput:
+        """Ищет источники по запросу или по теме сообщения, на которое ответили."""
+        query = (
+            state["decision"].get("query", "")
+            or state.get("previous", {}).get("original", "").strip()
+            or state.get("quoted_text", "").strip()
+        )
+        if not query:
+            result = NoteSearchResult(kind="needs_query")
+        elif self._search_notes is None:
+            result = NoteSearchResult(kind="unavailable")
+        else:
+            result = self._search_notes(SearchRequest(query=query))
+        return {"reply": {"kind": "search", "search": result.model_dump(mode="json")}}
 
     def _draft(self, state: _IdeaState) -> _IdeaOutput:
         """Готовит черновик и предлагает редакцию для свободной идеи."""

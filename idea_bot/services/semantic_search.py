@@ -2,6 +2,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from itertools import batched
+from math import isfinite
 from time import perf_counter
 from typing import Protocol
 
@@ -12,23 +13,54 @@ from idea_bot.services.obsidian_scan import MarkdownSources, NoteChunk, ScannedN
 EMBEDDING_DIMENSIONS = 1024
 _BATCH_SIZE = 24
 _CONTEXT_CHARS = 512
-_QUERY_INSTRUCTION = "Given a question, retrieve Obsidian note passages that answer the question"
+EMBEDDING_MODEL_MISMATCH = (
+    "Индекс построен другой версией модели или с другими настройками эмбеддингов. "
+    "Пересобери индекс командой build."
+)
 
 
 class IndexingError(Exception):
     """Сообщает о проблеме с построением индекса или поиском."""
 
 
+@dataclass(frozen=True, slots=True)
+class EmbeddingIdentity:
+    """Описывает конфигурацию, с которой совместимы сохранённые векторы."""
+
+    provider: str
+    model: str
+    version: str | None = None
+    dimensions: int = EMBEDDING_DIMENSIONS
+    endpoint: str | None = None
+
+
 class EmbeddingModel(Protocol):
     """Задаёт преобразование текста в векторы для индекса и запроса."""
 
-    def fingerprint(self) -> str:
-        """Возвращает идентификатор версии модели."""
+    def fingerprint(self) -> EmbeddingIdentity:
+        """Возвращает идентификатор провайдера, модели и доступной версии."""
         ...
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        """Вычисляет векторы в порядке входных текстов."""
+        """Вычисляет векторы фрагментов в порядке входных текстов."""
         ...
+
+    def embed_query(self, query: str) -> list[float]:
+        """Вычисляет вектор поискового запроса."""
+        ...
+
+
+def validate_embeddings(vectors: list[list[float]], count: int, provider: str) -> None:
+    """Проверяет число, размерность и значения векторов перед передачей в индекс."""
+    if len(vectors) != count:
+        raise IndexingError(f"{provider} вернул неверное число эмбеддингов.")
+    for vector in vectors:
+        if len(vector) != EMBEDDING_DIMENSIONS:
+            raise IndexingError(
+                f"{provider} вернул вектор размерности {len(vector)}. Нужна модель с {EMBEDDING_DIMENSIONS} измерениями."
+            )
+        if not any(vector) or not all(isfinite(value) for value in vector):
+            raise IndexingError(f"{provider} вернул некорректный эмбеддинг.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,13 +94,14 @@ class SearchHit:
     title: str
     chunk: NoteChunk
     distance: float
+    related_from: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class IndexSnapshot:
     """Содержит версию модели и хеши успешно опубликованных заметок."""
 
-    model: str
+    model: EmbeddingIdentity
     hashes: dict[str, str]
     vault: str | None
 
@@ -102,12 +135,17 @@ class IndexRefresh(Protocol):
 class VectorStore(Protocol):
     """Хранит один снимок хранилища и ищет похожие фрагменты."""
 
-    def replace(self, model: str, batches: Iterable[IndexBatch], *, vault: str) -> IndexStats:
+    def replace(self, model: EmbeddingIdentity, batches: Iterable[IndexBatch], *, vault: str) -> IndexStats:
         """Публикует индекс после обработки всех групп."""
         ...
 
+    def check_compatibility(self, model: EmbeddingIdentity, *, vault: str | None) -> None:
+        """Проверяет совместимость снимка и модели перед отправкой поискового запроса."""
+        ...
+
     def nearest(
-        self, model: str, embedding: list[float], limit: int, *, vault: str | None = None
+        self, model: EmbeddingIdentity, embedding: list[float], limit: int, *,
+        vault: str | None = None, related_limit: int = 0, keywords: str | None = None,
     ) -> list[SearchHit]:
         """Возвращает ближайшие фрагменты для указанной версии модели и хранилища."""
         ...
@@ -189,7 +227,7 @@ class SemanticSearch:
                 assert isinstance(result, ScannedNote)
                 if result.chunks and not checked_model:
                     if self._model.fingerprint() != snapshot.model:
-                        raise IndexingError("Индекс построен другой версией модели. Перестрой индекс.")
+                        raise IndexingError(EMBEDDING_MODEL_MISMATCH)
                     checked_model = True
                 try:
                     batch = _index_batch((result,), timed_embed)
@@ -222,7 +260,10 @@ class SemanticSearch:
                 changes.scanned, updated, len(removed), tuple(issues), scan_seconds, embedding_seconds,
             )
 
-    def search(self, query: str, *, limit: int = 5, vault: str | None = None) -> list[SearchHit]:
+    def search(
+        self, query: str, *, limit: int = 5, vault: str | None = None,
+        related_limit: int = 0, lexical: bool = False,
+    ) -> list[SearchHit]:
         """Ищет фрагменты по запросу и возвращает источники."""
         query = query.strip()
         if not query:
@@ -230,12 +271,16 @@ class SemanticSearch:
         if not 1 <= limit <= 50:
             raise IndexingError("Число результатов должно быть от 1 до 50.")
         model = self._model.fingerprint()
-        vector, = self._model.embed([f"Instruct: {_QUERY_INSTRUCTION}\nQuery: {query}"])
+        self._store.check_compatibility(model, vault=vault)
+        vector = self._model.embed_query(query)
         if self._model.fingerprint() != model:
             raise IndexingError("Версия модели изменилась во время поиска. Повтори запрос.")
-        return self._store.nearest(model, vector, limit, vault=vault)
+        return self._store.nearest(
+            model, vector, limit, vault=vault, related_limit=related_limit,
+            keywords=query if lexical else None,
+        )
 
-    def _batches(self, sources: MarkdownSources, model: str) -> Iterator[IndexBatch]:
+    def _batches(self, sources: MarkdownSources, model: EmbeddingIdentity) -> Iterator[IndexBatch]:
         """Готовит эмбеддинги частями и проверяет версию перед публикацией."""
         for group in batched(scan_vault(sources), _BATCH_SIZE):
             notes = []

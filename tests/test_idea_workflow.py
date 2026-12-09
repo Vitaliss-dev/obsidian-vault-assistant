@@ -1,7 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -16,10 +16,58 @@ from idea_bot.services.idea_workflow import (
     RevisionRequest,
     RevisionResult,
 )
+from idea_bot.services.note_search import NoteSearchResult, SearchRequest
 from idea_bot.services.save_idea import TitleModelError, TitleResult
 
 
 class IdeaWorkflowTest(TestCase):
+    def test_explicit_search_uses_quote_and_open_draft_without_changing_them(self) -> None:
+        """Передаёт тему из ответа в поиск и восстанавливает результат из контрольной точки."""
+        self.classifier.classify.return_value = IntentDecision(intent="idea")
+        self.classifier.revise.return_value = RevisionResult(edited_text="Плавать каждую среду.")
+        search = Mock(return_value=NoteSearchResult(kind="empty"))
+        graph = IdeaWorkflow(self.repository, self.classifier, checkpointer=InMemorySaver(), search=search)
+        original = "Плавать по средам"
+        draft = graph.run(IdeaInput(text=original, source_id="idea", from_voice=False))
+        question = "Я уже делал что-то подобное?"
+        request = IdeaInput(text=question, source_id="reply", from_voice=False)
+        response = graph.run(request, reply_to="idea")
+        self.assertEqual(response.search.kind, "empty")
+        self.assertEqual(graph.resume("reply"), response)
+        self.assertEqual(graph.resume("idea"), draft)
+        response = graph.run(IdeaInput(text="/search", source_id="quoted", from_voice=False, quoted_text=original))
+        self.assertEqual(response.search.kind, "empty")
+        self.assertEqual(search.call_args_list, [call(SearchRequest(query=original))] * 2)
+        self.repository.save.assert_not_called()
+
+    def test_natural_history_question_uses_original_text_and_free_idea_stays_draft(self) -> None:
+        """Принимает вопрос о своих записях и защищает свободную идею от поиска."""
+        self.classifier.classify.return_value = IntentDecision(intent="search")
+        search = Mock(return_value=NoteSearchResult(kind="empty"))
+        graph = IdeaWorkflow(self.repository, self.classifier, search=search)
+        question = "Какое качество сна у меня было вчера?"
+        result = graph.run(IdeaInput(text=question, source_id="voice", from_voice=True))
+        self.assertEqual(result.search.kind, "empty")
+        search.assert_called_once_with(SearchRequest(query=question))
+        free = graph.run(IdeaInput(text="У меня идея чаще плавать", source_id="free", from_voice=False))
+        self.assertEqual(free.kind, "draft")
+        search.assert_called_once()
+        self.repository.save.assert_not_called()
+
+    def test_personal_question_goes_to_search_even_if_classifier_would_make_a_draft(self) -> None:
+        """Направляет вопрос о прошлом в поиск без вызова классификатора."""
+        self.classifier.classify.return_value = IntentDecision(intent="unclear")
+        search = Mock(return_value=NoteSearchResult(kind="empty"))
+        graph = IdeaWorkflow(self.repository, self.classifier, search=search)
+        question = "Когда я последний раз общался со Светой?"
+        result = graph.run(IdeaInput(text=question, source_id="history", from_voice=False))
+        self.assertEqual(result.kind, "search")
+        search.assert_called_once_with(SearchRequest(query=question))
+        self.classifier.classify.assert_not_called()
+        self.repository.save.assert_not_called()
+        unrelated = graph.run(IdeaInput(text="Когда открывается бассейн?", source_id="generic", from_voice=False))
+        self.assertEqual(unrelated.kind, "ignore")
+
     def test_voice_cancellation_and_negation_inside_idea(self) -> None:
         """Отличает отмену команды от отрицания в содержании заметки."""
         cancelled = self.graph.run(IdeaInput(

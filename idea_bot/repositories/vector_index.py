@@ -1,6 +1,12 @@
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
+from itertools import zip_longest
+from json import dumps, loads
+from pathlib import PurePosixPath
+from posixpath import normpath
+from urllib.parse import unquote, urlsplit
 
 from pgvector import Vector
 from pgvector.psycopg import register_vector
@@ -12,6 +18,8 @@ from idea_bot.repositories.postgres import PostgresDatabase
 from idea_bot.services.obsidian_scan import NoteChunk
 from idea_bot.services.semantic_search import (
     EMBEDDING_DIMENSIONS,
+    EMBEDDING_MODEL_MISMATCH,
+    EmbeddingIdentity,
     IndexBatch,
     IndexRefresh,
     IndexSnapshot,
@@ -70,6 +78,39 @@ ON CONFLICT (path) DO UPDATE SET
     content_sha256 = excluded.content_sha256
 """
 
+_RELATED_SEARCH = """
+WITH nearest_per_note AS (
+    SELECT DISTINCT ON (c.path)
+           n.title, c.path, c.headings, c.content, c.start_line, c.end_line,
+           c.start_offset, c.end_offset, c.embedding <=> %s AS distance
+    FROM obsidian_chunks c JOIN obsidian_notes n USING (path)
+    WHERE c.path = ANY(%s)
+    ORDER BY c.path, distance, c.start_offset
+)
+SELECT * FROM nearest_per_note ORDER BY distance, path LIMIT %s
+"""
+
+_KEYWORD_SEARCH = """
+WITH term_query AS (
+    SELECT to_tsquery('simple', string_agg(quote_literal(term), ' | ')) AS query
+    FROM unnest(tsvector_to_array(to_tsvector('russian', %s))) AS terms(term)
+)
+SELECT n.title, c.path, c.headings, c.content, c.start_line, c.end_line,
+       c.start_offset, c.end_offset, c.embedding <=> %s AS distance
+FROM obsidian_chunks c JOIN obsidian_notes n USING (path)
+CROSS JOIN term_query q
+CROSS JOIN LATERAL (VALUES (
+    setweight(to_tsvector('russian', n.title || ' ' || c.path || ' ' || array_to_string(c.headings, ' ')), 'A')
+    || setweight(to_tsvector('russian', c.content), 'B')
+)) AS document(tokens)
+WHERE document.tokens @@ q.query
+ORDER BY ts_rank_cd(document.tokens, q.query) DESC, distance, c.path, c.start_offset
+LIMIT %s
+"""
+
+_LINK_SOURCES = 3
+_LINK_CANDIDATES = 24
+
 
 def _lock_index(connection: Connection) -> None:
     """Исключает одновременную сверку и полную пересборку индекса."""
@@ -78,7 +119,7 @@ def _lock_index(connection: Connection) -> None:
         raise IndexingError("Индекс уже обновляется другим процессом.")
 
 
-def _read_index_identity(connection: Connection) -> tuple[str, str | None]:
+def _read_index_identity(connection: Connection) -> tuple[EmbeddingIdentity, str | None]:
     """Возвращает версию модели и путь хранилища опубликованного индекса."""
     table, = connection.execute("SELECT to_regclass('obsidian_index_state')").fetchone()
     if table is not None:
@@ -86,8 +127,114 @@ def _read_index_identity(connection: Connection) -> tuple[str, str | None]:
             "SELECT model, to_jsonb(s)->>'vault' FROM obsidian_index_state AS s"
         ).fetchone()
         if state is not None:
-            return state[0], state[1]
+            stored, vault = state
+            if stored.startswith("{"):
+                try:
+                    return EmbeddingIdentity(**loads(stored)), vault
+                except (TypeError, ValueError):
+                    raise IndexingError(EMBEDDING_MODEL_MISMATCH) from None
+            # В снимках до BOT-14A хранилась строка «имя@дайджест» локальной модели.
+            model, separator, version = stored.rpartition("@")
+            if separator and model and version:
+                return EmbeddingIdentity("ollama", model, version=version), vault
+            raise IndexingError(EMBEDDING_MODEL_MISMATCH)
     raise IndexingError("Индекс Obsidian ещё не построен.")
+
+
+def _check_compatibility(connection: Connection, model: EmbeddingIdentity, vault: str | None) -> None:
+    """Сверяет хранилище и конфигурацию модели с опубликованным снимком."""
+    indexed_model, indexed_vault = _read_index_identity(connection)
+    if vault is not None and indexed_vault is not None and indexed_vault != vault:
+        raise IndexingError("Индекс привязан к другому хранилищу Obsidian. Проверь путь хранилища.")
+    if indexed_model != model:
+        raise IndexingError(EMBEDDING_MODEL_MISMATCH)
+
+
+def _resolve_link(
+    source: str, link: dict, paths: set[str], by_name: dict[str, list[str]]
+) -> str | None:
+    """Разрешает локальную ссылку и пропускает внешние и неоднозначные цели."""
+    if link.get("embedded"):
+        return None
+    target = link["target"]
+    wiki = link["syntax"] == "wikilink"
+    if wiki:
+        target = target.split("#", 1)[0].strip()
+        if "://" in target or target.startswith("//"):
+            return None
+    else:
+        try:
+            address = urlsplit(target)
+        except ValueError:
+            return None
+        if address.scheme or address.netloc:
+            return None
+        target = unquote(address.path)
+    if not target:
+        return None
+    if not target.casefold().endswith(".md"):
+        target += ".md"
+
+    relative = normpath(str(PurePosixPath(source).parent / target))
+    rooted = normpath(target.lstrip("/"))
+    if target.startswith("/"):
+        return rooted if rooted in paths else None
+    if relative in paths:
+        return relative
+    if wiki:
+        if rooted in paths:
+            return rooted
+        matches = by_name.get(target, [])
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _related_rows(cursor, rows: list[dict], embedding: list[float], limit: int) -> list[dict]:
+    """Выбирает ближайшие фрагменты из заметок, на которые ведут прямые связи."""
+    direct = list(dict.fromkeys(row["path"] for row in rows))
+    anchors = direct[:_LINK_SOURCES]
+    cursor.execute("SELECT path, links FROM obsidian_notes WHERE path = ANY(%s)", (anchors,))
+    outgoing = {row["path"]: row["links"] for row in cursor.fetchall()}
+    if not any(outgoing.values()):
+        return []
+    paths = {row["path"] for row in cursor.execute("SELECT path FROM obsidian_notes")}
+    by_name = defaultdict(list)
+    for path in paths:
+        by_name[PurePosixPath(path).name].append(path)
+    linked_from: dict[str, str] = {}
+    seen = set(direct)
+    for source in anchors:
+        for link in outgoing.get(source, ()):
+            path = _resolve_link(source, link, paths, by_name)
+            if path is not None and path not in seen:
+                linked_from[path] = source
+                seen.add(path)
+            if len(linked_from) >= _LINK_CANDIDATES:
+                break
+        if len(linked_from) >= _LINK_CANDIDATES:
+            break
+    if not linked_from:
+        return []
+    cursor.execute(_RELATED_SEARCH, (Vector(embedding), list(linked_from), limit))
+    return [dict(row, related_from=linked_from[row["path"]]) for row in cursor.fetchall()]
+
+
+def _merge_candidates(semantic: list[dict], lexical: list[dict], limit: int) -> list[dict]:
+    """Чередует два ранжированных списка, пропуская одинаковые фрагменты."""
+    candidates = []
+    seen = set()
+    for pair in zip_longest(semantic, lexical):
+        for row in pair:
+            if row is None:
+                continue
+            key = row["path"], row["start_offset"]
+            if key not in seen:
+                seen.add(key)
+                candidates.append(row)
+                if len(candidates) == limit:
+                    return candidates
+    return candidates
 
 
 def _stage_batch(connection: Connection, batch: IndexBatch) -> None:
@@ -153,7 +300,7 @@ class PostgresVectorIndex:
         """Принимает подключение к PostgreSQL проекта."""
         self._database = database
 
-    def replace(self, model: str, batches: Iterable[IndexBatch], *, vault: str) -> IndexStats:
+    def replace(self, model: EmbeddingIdentity, batches: Iterable[IndexBatch], *, vault: str) -> IndexStats:
         """Готовит временный снимок и целиком публикует его одной транзакцией."""
         with self._database.connect() as connection:
             _lock_index(connection)
@@ -185,7 +332,7 @@ class PostgresVectorIndex:
                 connection.execute(
                     """INSERT INTO obsidian_index_state (model, vault) VALUES (%s, %s)
                        ON CONFLICT (singleton) DO UPDATE SET model = excluded.model, vault = excluded.vault""",
-                    (model, vault),
+                    (dumps(asdict(model)), vault),
                 )
             return IndexStats(note_count, chunk_count)
 
@@ -205,17 +352,19 @@ class PostgresVectorIndex:
             hashes = dict(connection.execute("SELECT path, content_sha256 FROM obsidian_notes"))
             yield _PostgresRefresh(connection, IndexSnapshot(model, hashes, vault))
 
+    def check_compatibility(self, model: EmbeddingIdentity, *, vault: str | None) -> None:
+        """Проверяет снимок до обращения к провайдеру за эмбеддингом."""
+        with self._database.connect() as connection:
+            _check_compatibility(connection, model, vault)
+
     def nearest(
-        self, model: str, embedding: list[float], limit: int, *, vault: str | None = None
+        self, model: EmbeddingIdentity, embedding: list[float], limit: int, *,
+        vault: str | None = None, related_limit: int = 0, keywords: str | None = None,
     ) -> list[SearchHit]:
         """Возвращает ближайшие фрагменты из одного опубликованного снимка."""
         with self._database.connect() as connection, connection.transaction():
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            indexed_model, indexed_vault = _read_index_identity(connection)
-            if indexed_model != model:
-                raise IndexingError("Индекс построен другой версией модели. Перестрой индекс.")
-            if vault is not None and indexed_vault is not None and indexed_vault != vault:
-                raise IndexingError("Индекс привязан к другому хранилищу Obsidian. Проверь путь хранилища.")
+            _check_compatibility(connection, model, vault)
             register_vector(connection)
             connection.execute(
                 """SELECT set_config(
@@ -235,6 +384,11 @@ class PostgresVectorIndex:
                        ORDER BY distance LIMIT %s""",
                     (Vector(embedding), limit),
                 ).fetchall()
+                if keywords:
+                    lexical_rows = cursor.execute(_KEYWORD_SEARCH, (keywords, Vector(embedding), limit)).fetchall()
+                    rows = _merge_candidates(rows, lexical_rows, limit)
+                if rows and related_limit:
+                    rows.extend(_related_rows(cursor, rows, embedding, related_limit))
 
         return [
             SearchHit(
@@ -244,6 +398,7 @@ class PostgresVectorIndex:
                     row["start_line"], row["end_line"], row["start_offset"], row["end_offset"],
                 ),
                 row["distance"],
+                row.get("related_from"),
             )
             for row in rows
         ]

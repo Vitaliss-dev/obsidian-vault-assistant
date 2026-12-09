@@ -4,7 +4,45 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from idea_bot.config import load_settings
+from idea_bot.config import load_embedding_settings, load_settings
+
+
+class EmbeddingSettingsTest(TestCase):
+    def test_selects_local_model_by_default_and_accepts_override(self) -> None:
+        """Выбирает локальный Ollama, даже если в окружении есть внешний ключ."""
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "unused-key"}, clear=True):
+            settings = load_embedding_settings()
+            self.assertEqual((settings.provider, settings.model, settings.api_key), ("ollama", "qwen3-embedding:0.6b", ""))
+            with patch.dict(os.environ, {"OLLAMA_EMBEDDING_MODEL": "other:latest"}):
+                self.assertEqual(load_embedding_settings().model, "other:latest")
+
+    def test_requires_openai_key_only_on_explicit_selection(self) -> None:
+        """Читает параметры выбранного API и скрывает ключ в представлении настроек."""
+        with patch.dict(os.environ, {"EMBEDDING_PROVIDER": "openai"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                load_embedding_settings()
+            with patch.dict(os.environ, {
+                "OPENAI_API_KEY": "test-key", "OPENAI_EMBEDDING_MODEL": "text-embedding-3-large",
+                "OPENAI_EMBEDDING_BASE_URL": "https://example.test/embeddings-api/",
+            }):
+                settings = load_embedding_settings()
+                self.assertEqual(settings.provider, "openai")
+                self.assertEqual(settings.model, "text-embedding-3-large")
+                self.assertEqual(settings.api_base_url, "https://example.test/embeddings-api")
+                self.assertNotIn("test-key", repr(settings))
+
+    def test_rejects_unknown_provider_and_insecure_endpoint(self) -> None:
+        """Отклоняет незнакомый провайдер и адрес, который может раскрыть ключ."""
+        with patch.dict(os.environ, {"EMBEDDING_PROVIDER": "unknown"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "EMBEDDING_PROVIDER"):
+                load_embedding_settings()
+        for endpoint in ("http://example.test/v1", "https://user:password@example.test", "https://example.test/?x=1"):
+            with self.subTest(endpoint=endpoint), patch.dict(os.environ, {
+                "EMBEDDING_PROVIDER": "openai", "OPENAI_API_KEY": "test-key",
+                "OPENAI_EMBEDDING_BASE_URL": endpoint,
+            }, clear=True):
+                with self.assertRaisesRegex(ValueError, "OPENAI_EMBEDDING_BASE_URL"):
+                    load_embedding_settings()
 
 
 class LoadSettingsTest(TestCase):

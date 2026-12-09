@@ -6,6 +6,7 @@ from telegram.error import InvalidToken
 from telegram.ext import Application
 
 from idea_bot.config import Settings, load_host_vault_path, load_settings
+from idea_bot.embedding_runtime import open_embedding_model
 from idea_bot.handlers.polling import run_polling
 from idea_bot.handlers.save_idea import save_idea_handlers
 from idea_bot.repositories.drafts import PostgresDraftStore
@@ -17,9 +18,9 @@ from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.services.drafts import DraftService
 from idea_bot.services.idea_workflow import IdeaWorkflow
 from idea_bot.services.index_refresh import IndexRefreshWorker
-from idea_bot.services.ollama_embedding import OllamaEmbeddingModel
+from idea_bot.services.note_search import NoteSearch, NoteSearchResult, SearchRequest
 from idea_bot.services.ollama_intent import OllamaIdeaModel
-from idea_bot.services.semantic_search import RefreshStats, SemanticSearch
+from idea_bot.services.semantic_search import IndexingError, RefreshStats, SemanticSearch
 from idea_bot.services.transcribe_voice import WhisperTranscriber
 
 
@@ -31,17 +32,21 @@ def build_application(settings: Settings) -> Iterator[Application]:
     """Собирает приложение и освобождает соединения с БД при остановке."""
     database = PostgresDatabase(settings.database_url)
     index = PostgresVectorIndex(database)
+    sources = ObsidianRepository(settings.vault_path, host_path=load_host_vault_path())
+    model = OllamaIdeaModel(settings.ollama_base_url, settings.ollama_model)
 
     def refresh_index(should_stop: Callable[[], bool]) -> RefreshStats | None:
         """Сверяет хранилище из фонового потока."""
-        embeddings = OllamaEmbeddingModel(settings.ollama_base_url)
+        with open_embedding_model(settings.embeddings, settings.ollama_base_url) as embeddings:
+            return SemanticSearch(index, embeddings).refresh(sources, should_stop=should_stop)
+
+    def find_notes(request: SearchRequest) -> NoteSearchResult:
+        """Ищет источники с тем же провайдером и хранилищем, что использует сверка."""
         try:
-            return SemanticSearch(index, embeddings).refresh(
-                ObsidianRepository(settings.vault_path, host_path=load_host_vault_path()),
-                should_stop=should_stop,
-            )
-        finally:
-            embeddings.close()
+            with open_embedding_model(settings.embeddings, settings.ollama_base_url, timeout=8.0) as embeddings:
+                return NoteSearch(SemanticSearch(index, embeddings), sources, model.review_evidence).run(request)
+        except IndexingError as error:
+            return NoteSearchResult(kind="unavailable", detail=str(error))
 
     worker = IndexRefreshWorker(refresh_index)
 
@@ -57,14 +62,14 @@ def build_application(settings: Settings) -> Iterator[Application]:
         journal = MessageJournal(database, settings.ideas_directory)
         repository = MarkdownRepository(settings.ideas_directory, journal)
         transcriber = WhisperTranscriber(settings.whisper_model_directory)
-        model = OllamaIdeaModel(settings.ollama_base_url, settings.ollama_model)
-        workflow = IdeaWorkflow(repository, model, checkpointer=checkpointer)
+        workflow = IdeaWorkflow(repository, model, checkpointer=checkpointer, search=find_notes)
         drafts = DraftService(repository, PostgresDraftStore(database), title_generator=model)
         application.add_handlers(save_idea_handlers(settings.owner_id, workflow, transcriber, drafts))
         try:
             yield application
         finally:
             worker.stop()
+            model.close()
 
 
 def main() -> None:

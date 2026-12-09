@@ -2,7 +2,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
 from os.path import normpath
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from stat import S_ISREG
 from typing import Literal
 
@@ -40,6 +40,17 @@ class ObsidianRepository:
             raise ValueError("Укажите существующую папку хранилища Obsidian.")
         self._root = root
         self.vault_identity = normpath(host_path) if host_path is not None else str(root)
+
+    def has_markdown(self, path: str) -> bool:
+        """Проверяет, что ссылка из индекса указывает на существующую заметку внутри хранилища."""
+        relative = PurePosixPath(path)
+        if relative.is_absolute() or ".." in relative.parts or relative.suffix.casefold() != ".md":
+            return False
+        candidate = self._root / relative
+        try:
+            return candidate.resolve(strict=True) == candidate and candidate.is_file()
+        except (OSError, RuntimeError):
+            return False
 
     def iter_paths(self) -> Iterator[str | VaultReadIssue]:
         """Перечисляет относительные пути Markdown и ошибки обхода."""

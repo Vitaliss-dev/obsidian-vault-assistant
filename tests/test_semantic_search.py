@@ -1,4 +1,6 @@
+import json
 from contextlib import contextmanager
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,14 +8,23 @@ from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 from postgres_fixture import test_database
 
+from idea_bot.config import EmbeddingSettings
+from idea_bot.embedding_runtime import open_embedding_model
 from idea_bot.repositories.obsidian import ObsidianRepository, VaultReadIssue
 from idea_bot.repositories.postgres import PostgresDatabase
 from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.search_vault import obsidian_uri
 from idea_bot.services import obsidian_scan
-from idea_bot.services.semantic_search import EMBEDDING_DIMENSIONS, IndexingError, IndexStats, SemanticSearch
+from idea_bot.services.semantic_search import (
+    EMBEDDING_DIMENSIONS,
+    EmbeddingIdentity,
+    IndexingError,
+    IndexStats,
+    SemanticSearch,
+)
 
 
 class FixtureEmbeddings:
@@ -21,9 +32,9 @@ class FixtureEmbeddings:
 
     version = "тестовая версия"
 
-    def fingerprint(self) -> str:
+    def fingerprint(self) -> EmbeddingIdentity:
         """Возвращает версию модели тестового индекса."""
-        return self.version
+        return EmbeddingIdentity("ollama", "qwen3-embedding:0.6b", version=self.version)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Различает тексты про плавание и несвязанные заметки."""
@@ -33,8 +44,26 @@ class FixtureEmbeddings:
             for text in texts
         ]
 
+    def embed_query(self, query: str) -> list[float]:
+        """Преобразует запрос тем же способом, что и фрагменты."""
+        vector, = self.embed([query])
+        return vector
+
 
 class SemanticSearchTest(TestCase):
+    def test_lexical_candidates_recover_a_declined_name_outside_vector_results(self) -> None:
+        """Находит «Света» по запросу «Светой», когда векторное ранжирование пропускает заметку."""
+        note = self.root / "Дневник.md"
+        note.write_text("Света позвонила после бассейна.", encoding="utf-8")
+        for number in range(8):
+            (self.root / f"Планы {number}.md").write_text("Разобрать список покупок", encoding="utf-8")
+        self.service.build(self.sources)
+        query = "Когда я последний раз общался со Светой?"
+        original = self.service.search(query, limit=4)
+        combined = self.service.search(query, limit=4, lexical=True)
+        self.assertNotIn(note.name, {hit.chunk.path for hit in original})
+        self.assertIn(note.name, {hit.chunk.path for hit in combined})
+
     def test_hnsw_returns_requested_limits_above_forty(self) -> None:
         """Проверяет лимиты 41–50 на реальном HNSW-индексе."""
         (self.root / "Плавание.md").write_text("План плавания", encoding="utf-8")
@@ -151,6 +180,82 @@ class SemanticSearchTest(TestCase):
         self.model = FixtureEmbeddings()
         self.service = SemanticSearch(PostgresVectorIndex(self.database), self.model)
         self.sources = ObsidianRepository(self.root)
+
+    def test_search_and_refresh_accept_legacy_ollama_identity(self) -> None:
+        """Использует прежнюю строку с именем и дайджестом без пересборки."""
+        note = self.root / "Плавание.md"
+        note.write_text("План плавания", encoding="utf-8")
+        self.service.build(self.sources)
+        with self.database.connect() as connection:
+            connection.execute(
+                "UPDATE obsidian_index_state SET model = %s", (f"qwen3-embedding:0.6b@{self.model.version}",),
+            )
+        self.assertEqual(self.service.search("Плавать")[0].chunk.path, note.name)
+        note.write_text("Плавать вечером", encoding="utf-8")
+        stats = self.service.refresh(self.sources)
+        self.assertEqual((stats.updated, stats.issues), (1, ()))
+        self.assertEqual(self.service.search("Плавать")[0].chunk.text, "Плавать вечером")
+
+    def test_external_provider_requires_rebuild_before_sending_text(self) -> None:
+        """Сверяет настройки до HTTP и использует внешний API после пересборки."""
+        note = self.root / "Плавание.md"
+        note.write_text("План плавания", encoding="utf-8")
+        self.service.build(self.sources)
+        note.write_text("Плавать вечером", encoding="utf-8")
+        requests = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            """Проверяет запросы и возвращает векторы в обратном порядке."""
+            self.assertEqual(str(request.url), "https://example.test/custom/v1/embeddings")
+            self.assertEqual(request.headers["Authorization"], "Bearer synthetic-key")
+            data = json.loads(request.content)
+            self.assertEqual(data["dimensions"], EMBEDDING_DIMENSIONS)
+            self.assertEqual(data["encoding_format"], "float")
+            self.assertEqual(data["model"], "text-embedding-3-large")
+            requests.append(data["input"])
+            vectors = self.model.embed(data["input"])
+            return httpx.Response(200, json={
+                "model": data["model"],
+                "data": [{"index": n, "embedding": vectors[n]} for n in reversed(range(len(vectors)))],
+            })
+
+        settings = EmbeddingSettings(
+            provider="openai", model="text-embedding-3-large",
+            api_base_url="https://example.test/custom/v1", api_key="synthetic-key",
+        )
+        client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+        with (
+            patch("idea_bot.services.openai_embedding.httpx.Client", new=client),
+            open_embedding_model(settings, "http://127.0.0.1:11434") as model,
+        ):
+            service = SemanticSearch(PostgresVectorIndex(self.database), model)
+            with self.assertRaisesRegex(IndexingError, "build"):
+                service.search("Плавать")
+            with self.assertRaisesRegex(IndexingError, "build"):
+                service.refresh(self.sources)
+            self.assertEqual(requests, [])
+
+            (self.root / "Сад.md").write_text("Посадить яблоню", encoding="utf-8")
+            self.assertEqual(service.build(self.sources), IndexStats(2, 2))
+            self.assertEqual(service.search("Плавать")[0].chunk.path, note.name)
+            self.assertEqual(requests[-1], ["Плавать"])
+            note.write_text("Плавать по средам", encoding="utf-8")
+            self.assertEqual(service.refresh(self.sources).updated, 1)
+
+            with self.database.connect() as connection:
+                identity, = connection.execute("SELECT model::jsonb FROM obsidian_index_state").fetchone()
+                self.assertEqual(identity, {
+                    "provider": "openai", "model": settings.model, "version": None,
+                    "dimensions": EMBEDDING_DIMENSIONS, "endpoint": settings.api_base_url,
+                })
+                connection.execute(
+                    """UPDATE obsidian_index_state
+                       SET model = jsonb_set(model::jsonb, '{dimensions}', '768')::text"""
+                )
+            previous_requests = list(requests)
+            with self.assertRaisesRegex(IndexingError, "build"):
+                service.search("Плавать")
+            self.assertEqual(requests, previous_requests)
 
     def test_build_and_search_return_ranked_sources_and_note_metadata(self) -> None:
         """Проверяет ранжирование, координаты, учёт модели и запись свойств."""

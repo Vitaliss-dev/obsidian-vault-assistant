@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import call, patch
 
+from httpx import ConnectTimeout, ReadTimeout
 from postgres_fixture import test_database
 from telegram import CallbackQuery, ForceReply, Message, Update
 from telegram.constants import ParseMode
@@ -17,11 +18,16 @@ from telegram.request import HTTPXRequest
 from idea_bot.__main__ import build_application, main
 from idea_bot.config import Settings
 from idea_bot.handlers.polling import poll_bot
+from idea_bot.repositories.obsidian import ObsidianRepository
+from idea_bot.repositories.postgres import PostgresDatabase
+from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.services.idea_workflow import IdeaWorkflow
 from idea_bot.services.idea_workflow import IntentDecision, IntentModelError, IntentRequest, RevisionResult
+from idea_bot.services.note_search import EvidenceQuote, EvidenceReview, NoteSearch, NoteSearchResult, SearchExcerpt
 from idea_bot.services.ollama_intent import OllamaIdeaModel
+from idea_bot.services.ollama_embedding import OllamaEmbeddingModel
 from idea_bot.services.save_idea import TitleModelError, TitleRequest, TitleResult
-from idea_bot.services.semantic_search import SemanticSearch
+from idea_bot.services.semantic_search import EMBEDDING_DIMENSIONS, EmbeddingIdentity, SemanticSearch
 from idea_bot.services.transcribe_voice import TranscriptionError, WhisperTranscriber
 
 
@@ -64,6 +70,9 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         self.classify = self.enterContext(
             patch.object(OllamaIdeaModel, "classify", return_value=IntentDecision(intent="other"))
         )
+        self.review_evidence = self.enterContext(
+            patch.object(OllamaIdeaModel, "review_evidence", return_value=EvidenceReview(matches=()))
+        )
         self.revise = self.enterContext(
             patch.object(
                 OllamaIdeaModel, "revise", return_value=RevisionResult(edited_text="Предложенная формулировка.")
@@ -75,7 +84,7 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
             )
         )
         bot_identity = json.dumps(
-            {"ok": True, "result": {"id": 123, "is_bot": True, "first_name": "Бот"}}
+            {"ok": True, "result": {"id": 123, "is_bot": True, "first_name": "Бот", "username": "idea_test_bot"}}
         ).encode()
 
         async def get_bot_identity(url, **_kwargs):
@@ -127,6 +136,169 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
             "data": data,
         }
         await self._process(number, "callback_query", callback)
+
+    async def test_search_in_owner_chat_finds_linked_evidence_and_resumes(self) -> None:
+        """Находит источники через диспетчер и читает журнал, отсутствующий в прямой выдаче."""
+        root = self.settings.vault_path
+        files = {
+            "Проекты/Черновик & Опыты.md": (
+                "# План\n\nСИГНАЛ-ЧЕРНОВИКА.\n\n[[Журнал/Проверка#Опыт]]\n"
+                "[Продолжение](../Журнал/Выводы%20проекта.md#Итог)\n"
+                "[[Одинаковая]]\n[Внешняя](https://example.test/Одинаковая.md)\n"
+            ),
+            "Журнал/Проверка.md": "# Вводное\n\nОбщий контекст.\n\n## Опыт\nПроверили <метку> & расписание.",
+            "Журнал/Выводы проекта.md": "# Итог\n\nОбсудили результаты.",
+            "Одна папка/Одинаковая.md": "Неоднозначная цель.",
+            "Другая папка/Одинаковая.md": "Другая неоднозначная цель.",
+            "Пропала.md": "СИГНАЛ-ЧЕРНОВИКА без файла.",
+        }
+        files.update({f"Фон {n}.md": "БЛИЗКАЯ, НО ДРУГАЯ ЗАМЕТКА." for n in range(9)})
+        for path, text in files.items():
+            note = root / path
+            note.parent.mkdir(exist_ok=True)
+            note.write_text(text, encoding="utf-8")
+
+        def embed(texts: list[str]) -> list[list[float]]:
+            """Делает журнал менее близким, чтобы он находился именно по ссылке."""
+            result = []
+            for text in texts:
+                vector = [0.0, 1.0]
+                if "СИГНАЛ-ЧЕРНОВИКА" in text or "вечернее плавание" in text:
+                    vector = [1.0, 0.0]
+                elif "БЛИЗКАЯ" in text:
+                    vector = [0.9, 0.3]
+                elif "Проверили" in text or "Обсудили результаты" in text:
+                    vector = [0.2, 0.9]
+                result.append(vector + [0.0] * (EMBEDDING_DIMENSIONS - 2))
+            return result
+
+        database = PostgresDatabase(self.settings.database_url)
+        quotes = {
+            "Проекты/Черновик & Опыты.md": "СИГНАЛ-ЧЕРНОВИКА.",
+            "Журнал/Проверка.md": "## Опыт\nПроверили <метку> & расписание.",
+            "Журнал/Выводы проекта.md": "Обсудили результаты.",
+        }
+
+        def review(request):
+            """Подтверждает релевантные цитаты из прямого и связанных источников."""
+            return EvidenceReview(matches=tuple(
+                EvidenceQuote(source=item.source, quote=quotes[item.path])
+                for item in request.candidates if item.path in quotes and quotes[item.path] in item.text
+            ))
+
+        self.review_evidence.side_effect = review
+        with (
+            patch.object(OllamaEmbeddingModel, "fingerprint", return_value=EmbeddingIdentity(
+                "ollama", "qwen3-embedding:0.6b", version="синтетическая версия",
+            )),
+            patch.object(OllamaEmbeddingModel, "embed", side_effect=embed) as embed_mock,
+            patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+        ):
+            model = OllamaEmbeddingModel("http://127.0.0.1:11434", "qwen3-embedding:0.6b")
+            try:
+                await asyncio.to_thread(
+                    SemanticSearch(PostgresVectorIndex(database), model).build, ObsidianRepository(root),
+                )
+            finally:
+                model.close()
+            (root / "Пропала.md").unlink()
+            embed_mock.reset_mock()
+            command = "/search@idea_test_bot вечернее плавание"
+            for number, update_type, chat, user in (
+                (11, "message", "private", 99),
+                (12, "message", "group", 42),
+                (13, "edited_message", "private", 42),
+                (14, "message", "private", 42),
+                (14, "message", "private", 42),
+            ):
+                payload = _message(number, chat, user, command)
+                payload["entities"] = [{"type": "bot_command", "offset": 0, "length": len(command.split()[0])}]
+                await self._process(number, update_type, payload)
+
+            self.assertEqual(embed_mock.call_count, 1)
+            self.assertEqual(reply.await_count, 2)
+            result = reply.call_args.args[0]
+            self.assertIn("<code>Проекты/Черновик &amp; Опыты.md</code>", result)
+            self.assertIn("Связанная заметка", result)
+            self.assertIn("<code>Журнал/Проверка.md</code>, строки 5–6", result)
+            self.assertIn("Проверили &lt;метку&gt; &amp; расписание.", result)
+            self.assertIn("<code>Журнал/Выводы проекта.md</code>", result)
+            self.assertNotIn("Пропала.md", result)
+            self.assertNotIn("<code>Одна папка/Одинаковая.md</code>", result)
+            self.assertNotIn("<code>Другая папка/Одинаковая.md</code>", result)
+            self.assertNotIn("БЛИЗКАЯ, НО ДРУГАЯ ЗАМЕТКА", result)
+        self.assertFalse(list(self.folder.iterdir()))
+        self.classify.assert_not_called()
+
+    async def test_search_explains_missing_topic_unbuilt_and_empty_index(self) -> None:
+        """Показывает три состояния поиска без вызова модели генерации ответа."""
+        with (
+            patch.object(OllamaEmbeddingModel, "fingerprint", return_value=EmbeddingIdentity(
+                "ollama", "qwen3-embedding:0.6b", version="синтетическая версия",
+            )),
+            patch.object(OllamaEmbeddingModel, "embed_query", return_value=[1.0] * EMBEDDING_DIMENSIONS),
+            patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+        ):
+            await self._process(20, "message", _message(20, "private", 42, "Я уже делал что-то подобное?"))
+            self.assertIn("Что поискать", reply.call_args.args[0])
+
+            command = "Найди в Obsidian: тренировки"
+            await self._process(21, "message", _message(21, "private", 42, command))
+            self.assertIn("Индекс Obsidian ещё не построен", reply.call_args.args[0])
+
+            model = OllamaEmbeddingModel("http://127.0.0.1:11434", "qwen3-embedding:0.6b")
+            store = PostgresVectorIndex(PostgresDatabase(self.settings.database_url))
+            try:
+                await asyncio.to_thread(
+                    SemanticSearch(store, model).build, ObsidianRepository(self.settings.vault_path),
+                )
+            finally:
+                model.close()
+            await self._process(22, "message", _message(22, "private", 42, command))
+            self.assertIn("Не нашёл в заметках подтверждения", reply.call_args.args[0])
+
+    async def test_search_retries_telegram_connect_timeout_without_running_search_again(self) -> None:
+        """Повторяет готовый ответ после тайм-аута подключения до отправки."""
+        result = NoteSearchResult(kind="found", excerpts=(SearchExcerpt(
+            title="Дневник", path="Дневник/Запись.md", start_line=2, end_line=3, text="Болела голова после прогулки.",
+        ),))
+        attempts = 0
+
+        async def send(*args, **kwargs):
+            """Первый запрос не успевает установить TLS-соединение."""
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimedOut() from ConnectTimeout("TLS handshake timeout")
+            return await self._new_notice(*args, **kwargs)
+
+        with (
+            patch.object(NoteSearch, "run", return_value=result) as search,
+            patch.object(Message, "reply_text", side_effect=send) as reply,
+        ):
+            question = "Какие проблемы со здоровьем у меня были за последнее время?"
+            await self._process(24, "message", _message(24, "private", 42, question))
+        search.assert_called_once()
+        self.assertEqual(reply.await_count, 2)
+        self.assertEqual(reply.await_args_list[0], reply.await_args_list[1])
+        self.assertIn("<code>Дневник/Запись.md</code>", reply.await_args.args[0])
+        self.assertGreater(reply.await_args.kwargs["connect_timeout"], 5)
+
+    async def test_search_does_not_duplicate_a_reply_after_telegram_read_timeout(self) -> None:
+        """Сохраняет контрольную точку и не повторяет возможно доставленный ответ."""
+        async def send(*_args, **_kwargs):
+            """Имитирует отсутствие подтверждения после отправки запроса."""
+            raise TimedOut() from ReadTimeout("No response after send")
+
+        with (
+            patch.object(NoteSearch, "run", return_value=NoteSearchResult(kind="empty")) as search,
+            patch.object(Message, "reply_text", side_effect=send) as reply,
+            self.assertLogs("idea_bot.handlers.save_idea", level="WARNING") as logs,
+        ):
+            await self._process(25, "message", _message(25, "private", 42, "Найди в заметках: тренировки"))
+        search.assert_called_once()
+        reply.assert_awaited_once()
+        self.assertIn("ReadTimeout", "\n".join(logs.output))
 
     async def test_only_owner_command_in_private_chat_saves_note_and_confirms(self) -> None:
         """Проверяет фильтр, исходный текст и ответ при повторной доставке."""
