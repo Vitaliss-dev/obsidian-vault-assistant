@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 from telegram.error import InvalidToken
 from telegram.ext import Application
@@ -63,8 +64,14 @@ def build_application(settings: Settings) -> Iterator[Application]:
         repository = MarkdownRepository(settings.ideas_directory, journal)
         transcriber = WhisperTranscriber(settings.whisper_model_directory)
         workflow = IdeaWorkflow(repository, model, checkpointer=checkpointer, search=find_notes)
-        drafts = DraftService(repository, PostgresDraftStore(database), title_generator=model)
-        application.add_handlers(save_idea_handlers(settings.owner_id, workflow, transcriber, drafts))
+        drafts = DraftService(
+            repository, PostgresDraftStore(database), title_generator=model, vault=sources,
+            compare=workflow.compare,
+        )
+        application.add_handlers(save_idea_handlers(
+            settings.owner_id, workflow, transcriber, drafts, journal=journal, vault=settings.vault_path,
+            vault_name=Path(Path(sources.vault_identity).name), refresh=worker.request_refresh,
+        ))
         try:
             yield application
         finally:

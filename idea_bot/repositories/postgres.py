@@ -27,6 +27,15 @@ CREATE TABLE IF NOT EXISTS idea_prompts (
     source_id text NOT NULL,
     PRIMARY KEY (scope, message_id)
 );
+ALTER TABLE idea_drafts ADD COLUMN IF NOT EXISTS comparison jsonb;
+ALTER TABLE idea_drafts ADD COLUMN IF NOT EXISTS addition jsonb;
+ALTER TABLE idea_messages ADD COLUMN IF NOT EXISTS original_sha256 text;
+ALTER TABLE idea_messages ADD COLUMN IF NOT EXISTS published_at timestamptz;
+ALTER TABLE idea_messages ADD COLUMN IF NOT EXISTS cancelled boolean NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS idea_undo_requests (
+    request_id text PRIMARY KEY,
+    source_id text REFERENCES idea_messages(source_id)
+);
 """
 
 

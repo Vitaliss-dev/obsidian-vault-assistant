@@ -103,7 +103,7 @@ CROSS JOIN LATERAL (VALUES (
     setweight(to_tsvector('russian', n.title || ' ' || c.path || ' ' || array_to_string(c.headings, ' ')), 'A')
     || setweight(to_tsvector('russian', c.content), 'B')
 )) AS document(tokens)
-WHERE document.tokens @@ q.query
+WHERE document.tokens @@ q.query AND c.path IS DISTINCT FROM %s::text
 ORDER BY ts_rank_cd(document.tokens, q.query) DESC, distance, c.path, c.start_offset
 LIMIT %s
 """
@@ -190,7 +190,9 @@ def _resolve_link(
     return None
 
 
-def _related_rows(cursor, rows: list[dict], embedding: list[float], limit: int) -> list[dict]:
+def _related_rows(
+    cursor, rows: list[dict], embedding: list[float], limit: int, exclude_path: str | None
+) -> list[dict]:
     """Выбирает ближайшие фрагменты из заметок, на которые ведут прямые связи."""
     direct = list(dict.fromkeys(row["path"] for row in rows))
     anchors = direct[:_LINK_SOURCES]
@@ -207,7 +209,7 @@ def _related_rows(cursor, rows: list[dict], embedding: list[float], limit: int) 
     for source in anchors:
         for link in outgoing.get(source, ()):
             path = _resolve_link(source, link, paths, by_name)
-            if path is not None and path not in seen:
+            if path is not None and path != exclude_path and path not in seen:
                 linked_from[path] = source
                 seen.add(path)
             if len(linked_from) >= _LINK_CANDIDATES:
@@ -360,6 +362,7 @@ class PostgresVectorIndex:
     def nearest(
         self, model: EmbeddingIdentity, embedding: list[float], limit: int, *,
         vault: str | None = None, related_limit: int = 0, keywords: str | None = None,
+        exclude_path: str | None = None,
     ) -> list[SearchHit]:
         """Возвращает ближайшие фрагменты из одного опубликованного снимка."""
         with self._database.connect() as connection, connection.transaction():
@@ -381,14 +384,17 @@ class PostgresVectorIndex:
                               c.start_line, c.end_line, c.start_offset, c.end_offset,
                               c.embedding <=> %s AS distance
                        FROM obsidian_chunks c JOIN obsidian_notes n USING (path)
+                       WHERE c.path IS DISTINCT FROM %s::text
                        ORDER BY distance LIMIT %s""",
-                    (Vector(embedding), limit),
+                    (Vector(embedding), exclude_path, limit),
                 ).fetchall()
                 if keywords:
-                    lexical_rows = cursor.execute(_KEYWORD_SEARCH, (keywords, Vector(embedding), limit)).fetchall()
+                    lexical_rows = cursor.execute(
+                        _KEYWORD_SEARCH, (keywords, Vector(embedding), exclude_path, limit),
+                    ).fetchall()
                     rows = _merge_candidates(rows, lexical_rows, limit)
                 if rows and related_limit:
-                    rows.extend(_related_rows(cursor, rows, embedding, related_limit))
+                    rows.extend(_related_rows(cursor, rows, embedding, related_limit, exclude_path))
 
         return [
             SearchHit(

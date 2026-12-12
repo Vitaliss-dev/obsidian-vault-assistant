@@ -3,24 +3,14 @@ import os
 import sys
 from pathlib import Path
 from textwrap import shorten
-from urllib.parse import quote, urlencode
 
 from idea_bot.config import load_database_url, load_embedding_settings, load_host_vault_path, load_ollama_base_url
 from idea_bot.embedding_runtime import open_embedding_model
-from idea_bot.repositories.obsidian import ObsidianRepository
+from idea_bot.repositories.obsidian import ObsidianRepository, obsidian_uri
 from idea_bot.repositories.postgres import PostgresDatabase
 from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.services.index_refresh import describe_refresh
 from idea_bot.services.semantic_search import IndexingError, SemanticSearch
-
-
-def obsidian_uri(vault: Path, relative_path: str) -> str:
-    """Формирует ссылку Obsidian на файл относительно корня хранилища."""
-    if vault.is_absolute():
-        target = {"path": (vault / relative_path).as_posix()}
-    else:
-        target = {"vault": vault.name, "file": relative_path}
-    return "obsidian://open?" + urlencode(target, quote_via=quote)
 
 
 def main() -> int:

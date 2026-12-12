@@ -32,6 +32,7 @@ class IndexRefreshWorker:
         self._refresh = refresh
         self._interval = interval_seconds
         self._stop = Event()
+        self._wake = Event()
         self._thread = Thread(target=self._run, name="obsidian-index-refresh", daemon=True)
 
     def start(self) -> None:
@@ -41,12 +42,18 @@ class IndexRefreshWorker:
     def stop(self) -> None:
         """Останавливает ожидание и просит текущий проход завершиться."""
         self._stop.set()
+        self._wake.set()
         if self._thread.is_alive():
             self._thread.join(timeout=1.0)
+
+    def request_refresh(self) -> None:
+        """Просит выполнить сверку сразу после изменения заметки."""
+        self._wake.set()
 
     def _run(self) -> None:
         """Выполняет проходы последовательно и повторяет сверку после ошибки."""
         while not self._stop.is_set():
+            self._wake.clear()
             started = monotonic()
             try:
                 stats = self._refresh(self._stop.is_set)
@@ -58,4 +65,4 @@ class IndexRefreshWorker:
                 _LOGGER.warning("Сверка индекса прервана. %s", error)
             except Exception as error:
                 _LOGGER.error("Сверка индекса прервана (%s).", type(error).__name__)
-            self._stop.wait(max(0.0, self._interval - (monotonic() - started)))
+            self._wake.wait(max(0.0, self._interval - (monotonic() - started)))

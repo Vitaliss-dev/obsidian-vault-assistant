@@ -89,6 +89,33 @@ class NoteSearchTest(TestCase):
         result = self.search.run(self.request)
         self.assertEqual((result.kind, result.excerpts), ("unavailable", ()))
 
+    def test_comparison_excludes_new_note_and_does_not_confirm_implementation_from_a_plan(self) -> None:
+        """Убирает новую заметку до запроса к модели и сохраняет подтверждённое сравнение."""
+        notes = [
+            ("Новая.md", "Автоматизировать выгрузку и добавить еженедельное расписание."),
+            ("План.md", "Хочу написать скрипт выгрузки файлов."),
+            ("Журнал.md", "Написал скрипт выгрузки файлов."),
+        ]
+        self.find.search.return_value = [
+            SearchHit(path, NoteChunk(path, (), quote, 1, 1, 0, len(quote)), 0.1) for path, quote in notes
+        ]
+        self.review.return_value = EvidenceReview(matches=(
+            EvidenceQuote(source=1, quote=notes[1][1], finding="implemented", stance="confirmed",
+                          overlap="Выгрузка файлов", difference="Еженедельное расписание"),
+            EvidenceQuote(source=2, quote="написал скрипт выгрузки файлов.", finding="implemented", stance="confirmed",
+                          overlap="Готовая выгрузка файлов", difference="Еженедельное расписание"),
+            EvidenceQuote(source=1, quote="Выдуманная реализация", overlap="Ложное совпадение"),
+        ))
+        result = self.search.run(SearchRequest(query=notes[0][1], compare=True, exclude_path=notes[0][0]))
+        request = self.review.call_args.args[0]
+        self.assertTrue(request.compare)
+        self.assertEqual([item.path for item in request.candidates], ["План.md", "Журнал.md"])
+        self.assertEqual(
+            [(item.path, item.stance, item.difference) for item in result.excerpts],
+            [("План.md", "uncertain", "Еженедельное расписание"), ("Журнал.md", "confirmed", "Еженедельное расписание")],
+        )
+        self.assertEqual(result.excerpts[1].text, notes[2][1])
+
     def test_bounds_retrieval_review_excerpt_and_reply_size(self) -> None:
         """Ограничивает набор кандидатов, текст для модели и количество цитат."""
         self.request = SearchRequest(query="Заметки о плавании")
@@ -103,12 +130,73 @@ class NoteSearchTest(TestCase):
         ))
         result = self.search.run(self.request)
         self.find.search.assert_called_once_with(
-            self.request.query, limit=6, vault="/vault", related_limit=2, lexical=True,
+            self.request.query, limit=6, vault="/vault", related_limit=2, lexical=True, exclude_path=None,
         )
         candidates = self.review.call_args.args[0].candidates
         self.assertEqual(len(candidates), 8)
         self.assertTrue(all(len(item.text) <= 400 for item in candidates))
         self.assertEqual(len(result.excerpts), 3)
+
+    def test_findings_distinguish_discussion_trial_use_and_implementation(self) -> None:
+        """Привязывает каждое действие к своей цитате и не выводит реализацию из применения."""
+        records = (
+            ("discussed", "Обсудили автоматический экспорт на встрече."),
+            ("attempted", "Попробовал автоматический экспорт, но тест упал."),
+            ("applied", "Применял готовый экспорт в еженедельных отчётах."),
+            ("implemented", "Реализовал автоматический экспорт и проверил результат."),
+        )
+        self.find.search.return_value = [
+            SearchHit("Проект", NoteChunk("Проект.md", (), quote, line, line, 0, len(quote)), 0.1)
+            for line, (_, quote) in enumerate(records, 1)
+        ]
+        matches = tuple(
+            EvidenceQuote(source=number, quote=quote, finding=kind, stance="confirmed")
+            for number, (kind, quote) in enumerate(records, 1)
+        )
+        self.review.return_value = EvidenceReview(matches=matches[:3])
+        request = SearchRequest(query="Реализовал ли я автоматический экспорт?")
+        result = self.search.run(request)
+        self.assertEqual(
+            [(item.kind, item.status, item.sources) for item in result.findings],
+            [
+                ("discussed", "confirmed", (1,)), ("attempted", "confirmed", (2,)),
+                ("applied", "confirmed", (3,)), ("implemented", "uncertain", ()),
+            ],
+        )
+        self.review.return_value = EvidenceReview(matches=matches[-1:])
+        finding, = self.search.run(request).findings
+        self.assertEqual((finding.kind, finding.status, finding.sources), ("implemented", "confirmed", (1,)))
+
+    def test_does_not_confirm_a_plan_or_hide_a_contradictory_source(self) -> None:
+        """Проверяет целое предложение и связывает противоречие с обеими цитатами."""
+        notes = (
+            ("План.md", "Решил реализовать экспорт в следующем спринте."),
+            ("Отчёт.md", "Реализовал экспорт в этой версии."),
+            ("Проверка.md", "В этой версии ещё не реализовал экспорт."),
+            ("Коллега.md", "Коллега реализовал экспорт в своём проекте."),
+        )
+        self.find.search.return_value = [
+            SearchHit(path, NoteChunk(path, (), quote, 1, 1, 0, len(quote)), 0.1)
+            for path, quote in notes
+        ]
+        request = SearchRequest(query="Реализовал ли я экспорт?")
+        plan = EvidenceQuote(source=1, quote="реализовать экспорт", finding="implemented", stance="confirmed")
+        unsupported_denial = EvidenceQuote(source=4, quote=notes[3][1], finding="implemented", stance="denied")
+        self.review.return_value = EvidenceReview(matches=(plan, unsupported_denial))
+        result = self.search.run(request)
+        self.assertEqual(result.findings[0].status, "uncertain")
+        self.assertEqual(result.excerpts[0].text, notes[0][1])
+        self.assertEqual(len(result.excerpts), 1)
+
+        confirmed = EvidenceQuote(source=2, quote=notes[1][1], finding="implemented", stance="confirmed")
+        denied = EvidenceQuote(source=2, quote="реализовал экспорт.", finding="implemented", stance="denied")
+        self.review.return_value = EvidenceReview(
+            matches=(plan, confirmed, denied), answer=EvidenceAnswer(source=2, text="Реализовал экспорт"),
+        )
+        result = self.search.run(request)
+        self.assertEqual((result.findings[0].status, result.findings[0].sources), ("conflicting", (1, 2)))
+        self.assertEqual([item.text for item in result.excerpts[:2]], [notes[1][1], notes[2][1]])
+        self.assertIsNone(result.answer)
 
 
 class EvidenceDeadlineTest(TestCase):

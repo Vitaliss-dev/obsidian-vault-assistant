@@ -7,6 +7,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import call, patch
+from urllib.parse import parse_qs, urlsplit
 
 from httpx import ConnectTimeout, ReadTimeout
 from postgres_fixture import test_database
@@ -18,12 +19,15 @@ from telegram.request import HTTPXRequest
 from idea_bot.__main__ import build_application, main
 from idea_bot.config import Settings
 from idea_bot.handlers.polling import poll_bot
+from idea_bot.repositories.message_journal import MessageJournal
 from idea_bot.repositories.obsidian import ObsidianRepository
 from idea_bot.repositories.postgres import PostgresDatabase
 from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.services.idea_workflow import IdeaWorkflow
 from idea_bot.services.idea_workflow import IntentDecision, IntentModelError, IntentRequest, RevisionResult
-from idea_bot.services.note_search import EvidenceQuote, EvidenceReview, NoteSearch, NoteSearchResult, SearchExcerpt
+from idea_bot.services.note_search import (
+    EvidenceQuote, EvidenceReview, NoteSearch, NoteSearchResult, SearchExcerpt, SearchFinding,
+)
 from idea_bot.services.ollama_intent import OllamaIdeaModel
 from idea_bot.services.ollama_embedding import OllamaEmbeddingModel
 from idea_bot.services.save_idea import TitleModelError, TitleRequest, TitleResult
@@ -72,6 +76,9 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         )
         self.review_evidence = self.enterContext(
             patch.object(OllamaIdeaModel, "review_evidence", return_value=EvidenceReview(matches=()))
+        )
+        self.compare = self.enterContext(
+            patch.object(IdeaWorkflow, "compare", return_value=NoteSearchResult(kind="empty"))
         )
         self.revise = self.enterContext(
             patch.object(
@@ -300,6 +307,31 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         reply.assert_awaited_once()
         self.assertIn("ReadTimeout", "\n".join(logs.output))
 
+    async def test_search_renders_conflicting_findings_with_both_sources_after_restart(self) -> None:
+        """Показывает вывод и обе цитаты после восстановления результата из PostgreSQL."""
+        result = NoteSearchResult(
+            kind="found",
+            findings=(SearchFinding(kind="implemented", status="conflicting", sources=(1, 2)),),
+            excerpts=(
+                SearchExcerpt(title="Отчёт", path="Отчёт.md", start_line=2, end_line=2, text="Реализовал экспорт."),
+                SearchExcerpt(title="Проверка", path="Проверка.md", start_line=8, end_line=8, text="Экспорт ещё не реализовал."),
+            ),
+        )
+        question = "Найди в заметках: реализовал ли я экспорт?"
+        with (
+            patch.object(NoteSearch, "run", return_value=result) as search,
+            patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+        ):
+            payload = _message(27, "private", 42, question)
+            await self._process(27, "message", payload)
+            await self._restart()
+            await self._process(27, "message", payload)
+        search.assert_called_once()
+        answer = reply.await_args.args[0]
+        self.assertIn("Реализация — источники расходятся [1] [2]", answer)
+        self.assertIn("[1] <b>Отчёт</b>\n<code>Отчёт.md</code>, строки 2–2", answer)
+        self.assertIn("[2] <b>Проверка</b>\n<code>Проверка.md</code>, строки 8–8", answer)
+
     async def test_only_owner_command_in_private_chat_saves_note_and_confirms(self) -> None:
         """Проверяет фильтр, исходный текст и ответ при повторной доставке."""
         idea = "Идея & запись?\n\n**Заметка на русском.**\n"
@@ -330,7 +362,8 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         self.assertEqual(reply.await_args_list[0].args, ("Что именно записать в заметку?",))
         for answer in reply.await_args_list[1:]:
             self.assertEqual(answer.args, ("Сохранено: <code>Идея &amp; запись.md</code>",))
-            self.assertEqual(answer.kwargs, {"parse_mode": ParseMode.HTML})
+            self.assertEqual(answer.kwargs["parse_mode"], ParseMode.HTML)
+            self.assertEqual(answer.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "undo:6")
         self.assertEqual(
             [record.getMessage() for record in logs.records],
             ["Сообщение 6 обработано. Заметка сохранена."] * 2,
@@ -479,7 +512,7 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         markup = reply.await_args_list[1].kwargs["reply_markup"]
         self.assertEqual(
             [button.text for row in markup.inline_keyboard for button in row],
-            ["Сохранить мои слова", "Отмена"],
+            ["Создать новую", "Отмена"],
         )
         self.assertIn("Не удалось расшифровать голосовое", messages[2])
         self.assertIn("пришли идею текстом", messages[2])
@@ -502,7 +535,10 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         note = self.folder / "Запись в бассейн.md"
         self.assertEqual(list(self.folder.iterdir()), [note])
         self.assertEqual(note.read_text(encoding="utf-8"), idea)
-        reply.assert_awaited_once_with(f"Сохранено: <code>{note.name}</code>", parse_mode=ParseMode.HTML)
+        self.assertEqual(reply.await_count, 1)
+        self.assertEqual(reply.await_args.args, (f"Сохранено: <code>{note.name}</code>",))
+        self.assertEqual(reply.await_args.kwargs["parse_mode"], ParseMode.HTML)
+        self.assertEqual(reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data, "undo:27")
 
     async def test_voice_draft_saves_selected_revision_once(self) -> None:
         """Проверяет выбор редакции, доступ владельца и заголовок голосовой заметки."""
@@ -524,14 +560,14 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
             self.assertIn(revision, reply.await_args.args[0])
             markup = reply.await_args.kwargs["reply_markup"]
             buttons = {button.text: button.callback_data for row in markup.inline_keyboard for button in row}
-            self.assertEqual(list(buttons), ["Сохранить этот вариант", "Сохранить мои слова", "Отмена"])
+            self.assertEqual(list(buttons), ["Создать новую · редакция", "Создать новую · мои слова", "Отмена"])
 
-            await self._click(32, 31, buttons["Сохранить этот вариант"], sender=99)
+            await self._click(32, 31, buttons["Создать новую · редакция"], sender=99)
             self.assertFalse(list(self.folder.iterdir()))
             answer.side_effect = TimedOut
-            await self._click(33, 31, buttons["Сохранить этот вариант"])
+            await self._click(33, 31, buttons["Создать новую · редакция"])
             answer.side_effect = None
-            await self._click(34, 31, buttons["Сохранить мои слова"])
+            await self._click(34, 31, buttons["Создать новую · мои слова"])
 
         note = self.folder / "Регулярное плавание.md"
         self.assertEqual(list(self.folder.iterdir()), [note])
@@ -608,7 +644,7 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
             self.assertNotIn("гитарой", reply.await_args.args[0])
             draft_message = self.last_notice
             button = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
-            self.assertEqual(button.text, "Сохранить мои слова")
+            self.assertEqual(button.text, "Создать новую")
 
             await self._restart()
             await self._click(53, draft_message, button.callback_data)
@@ -672,6 +708,157 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         notes = list(self.folder.iterdir())
         self.assertEqual(len(notes), 1)
         self.assertEqual(notes[0].read_text(encoding="utf-8"), idea)
+
+    async def test_bot17_appends_only_after_confirmation_and_only_once(self) -> None:
+        """Выбирает заметку из всего хранилища и подтверждает дополнение после перезапуска."""
+        target = self.settings.vault_path / "Цели & итоги по годам.md"
+        target.write_text("Реализовал ежедневный экспорт.\n", encoding="utf-8")
+        self.classify.return_value = IntentDecision(intent="idea")
+        self.revise.return_value = RevisionResult(edited_text="Предложенная <формулировка>.")
+        self.compare.return_value = NoteSearchResult(kind="found", excerpts=(SearchExcerpt(
+            title="Проект", path=target.name, start_line=1, end_line=1, text="Реализовал ежедневный экспорт.",
+            overlap="Автоматический экспорт", difference="Добавить еженедельные отчёты",
+            finding="implemented", stance="confirmed",
+        ),))
+        with patch.object(Message, "reply_text", side_effect=self._new_notice) as reply, patch.object(CallbackQuery, "answer"):
+            await self._process(80, "message", _message(80, "private", 42, "Добавить еженедельные отчёты к экспорту."))
+            self.assertEqual(list(self.folder.iterdir()), [])
+            comparison = reply.await_args_list[0]
+            self.assertIn("Реализация подтверждена", comparison.args[0])
+            self.assertIn("Добавить еженедельные отчёты", comparison.args[0])
+            link = comparison.kwargs["reply_markup"].inline_keyboard[0][0].copy_text.text
+            self.assertTrue(link.startswith("obsidian://open?vault="))
+            self.assertEqual(parse_qs(urlsplit(link).query)["file"], [target.name])
+            targets = reply.await_args.kwargs["reply_markup"].inline_keyboard[2][0].callback_data
+            await self._click(81, self.last_notice, targets)
+            choice = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            await self._click(82, self.last_notice, choice)
+            notice = self.last_notice
+            confirm = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            self.assertEqual(reply.await_args.kwargs["parse_mode"], ParseMode.HTML)
+            self.assertIn("<code>Цели &amp; итоги по годам.md</code>", reply.await_args.args[0])
+            self.assertIn("Предложенная &lt;формулировка&gt;.", reply.await_args.args[0])
+            self.assertEqual(target.read_text(encoding="utf-8"), "Реализовал ежедневный экспорт.\n")
+            target.write_text("Реализовал ежедневный экспорт.\nСделал правку.\n", encoding="utf-8")
+            await self._click(83, notice, confirm)
+            self.assertIn("изменилась", reply.await_args.args[0])
+            await self._click(84, notice, choice)
+            confirm = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            notice = self.last_notice
+            await self._restart()
+            await self._click(85, notice, confirm)
+            self.assertIn("Дополнено", reply.await_args.args[0])
+            await self._click(86, notice, confirm)
+        self.assertEqual(
+            target.read_text(encoding="utf-8"),
+            "Реализовал ежедневный экспорт.\nСделал правку.\n\nПредложенная <формулировка>.\n",
+        )
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    async def test_bot17_acknowledges_creation_before_search_and_trashes_the_bound_file(self) -> None:
+        """Проверяет порядок ответа, привязку отмены, подтверждение правок и повтор команды."""
+        original = _message(90, "private", 42, "Запиши идею: Первая заметка")
+
+        with patch.object(Message, "reply_text", side_effect=self._new_notice) as reply, patch.object(CallbackQuery, "answer"):
+            def unavailable(text, *, exclude_path=None):
+                """Проверяет, что запись уже опубликована и подтверждена до поиска."""
+                self.assertTrue((self.settings.vault_path / exclude_path).is_file())
+                self.assertIn("Сохранено", reply.await_args.args[0])
+                self.assertIn(text, exclude_path)
+                return NoteSearchResult(kind="unavailable")
+
+            self.compare.side_effect = unavailable
+            await self._process(90, "message", original)
+            button = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            first_notice = self.last_notice
+            await self._process(91, "message", _message(91, "private", 42, "Запиши идею: Поздняя заметка"))
+            path = self.folder / "Первая заметка.md"
+            path.write_text("Правка после создания.", encoding="utf-8")
+            await self._click(92, first_notice, button, sender=99)
+            self.assertTrue(path.is_file())
+            await self._click(93, first_notice, button)
+            confirm = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            self.assertEqual(reply.await_args.kwargs["parse_mode"], ParseMode.HTML)
+            self.assertIn("<code>Первая заметка.md</code>", reply.await_args.args[0])
+            self.assertTrue(path.is_file())
+            await self._click(94, self.last_notice, confirm)
+            self.assertFalse(path.exists())
+            late = self.folder / "Поздняя заметка.md"
+            self.assertTrue(late.is_file())
+            await self._process(95, "message", original)
+            self.assertEqual(reply.await_args.args, ("Создание этой заметки уже отменено.",))
+            self.assertFalse(path.exists())
+            undo = _message(96, "private", 42, "Отмени последнее создание")
+            await self._process(96, "message", undo)
+            self.assertFalse(late.exists())
+            await self._process(97, "message", _message(97, "private", 42, "Запиши идею: Ещё одна заметка"))
+            await self._process(98, "message", undo)
+            self.assertTrue((self.folder / "Ещё одна заметка.md").is_file())
+        self.assertEqual(self.compare.call_count, 3)
+        trash = self.settings.vault_path / ".trash"
+        moved, = trash.rglob("Первая заметка.md")
+        self.assertEqual(moved.read_text(encoding="utf-8"), "Правка после создания.")
+        self.assertFalse(ObsidianRepository(self.settings.vault_path).has_markdown(
+            moved.relative_to(self.settings.vault_path).as_posix()
+        ))
+
+    async def test_bot17_retries_unavailable_comparison_without_creating_file(self) -> None:
+        """После сбоя повторяет поиск и разрешает создать файл только по кнопке."""
+        self.classify.return_value = IntentDecision(intent="idea")
+        self.compare.side_effect = [NoteSearchResult(kind="unavailable"), NoteSearchResult(kind="empty")]
+        with (
+            patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+            patch.object(CallbackQuery, "answer"),
+            patch.object(CallbackQuery, "edit_message_reply_markup"),
+        ):
+            await self._process(110, "message", _message(110, "private", 42, "Добавить короткую разминку."))
+            self.assertIn("недоступен", reply.await_args.args[0])
+            retry = reply.await_args.kwargs["reply_markup"].inline_keyboard[2][0].callback_data
+            await self._click(111, self.last_notice, retry)
+            self.assertEqual(reply.await_args.args, ("Похожих заметок не найдено.",))
+            self.assertEqual(list(self.folder.iterdir()), [])
+            create = reply.await_args.kwargs["reply_markup"].inline_keyboard[1][0].callback_data
+            await self._click(112, self.last_notice, create)
+            note, = self.folder.iterdir()
+            self.assertEqual(note.read_text(encoding="utf-8"), "Добавить короткую разминку.")
+
+    async def test_bot18_recovers_cancelled_creation_when_original_update_returns_first(self) -> None:
+        """После сбоя сразу после переноса повтор исходной команды видит отмену."""
+        message = _message(120, "private", 42, "Запиши идею: Проверка корзины")
+        with patch.object(Message, "reply_text", side_effect=self._new_notice) as reply, patch.object(CallbackQuery, "answer"):
+            await self._process(120, "message", message)
+            notice = self.last_notice
+            undo = reply.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            with patch.object(MessageJournal, "_mark_cancelled", side_effect=OSError("Сбой после переноса.")):
+                await self._click(121, notice, undo)
+                self.assertIn("Не удалось отменить", reply.await_args.args[0])
+            self.assertEqual(list(self.folder.iterdir()), [])
+            await self._restart()
+            await self._process(122, "message", message)
+            self.assertEqual(reply.await_args.args, ("Создание этой заметки уже отменено.",))
+            await self._click(123, notice, undo)
+            self.assertEqual(reply.await_args.args, ("Создание этой заметки уже отменено.",))
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(len(list((self.settings.vault_path / ".trash").rglob("Проверка корзины.md"))), 1)
+
+    async def test_bot18_closed_draft_accepts_independent_save_command(self) -> None:
+        """Точная команда с новым текстом работает и как ответ на закрытый черновик."""
+        self.classify.return_value = IntentDecision(intent="idea")
+        with (
+            patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+            patch.object(CallbackQuery, "answer"),
+            patch.object(CallbackQuery, "edit_message_reply_markup"),
+        ):
+            await self._process(125, "message", _message(125, "private", 42, "Идея для отмены"))
+            notice = self.last_notice
+            cancel = reply.await_args.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data
+            await self._click(126, notice, cancel)
+            new_command = _message(127, "private", 42, "Запиши идею: Отдельная запись")
+            new_command["reply_to_message"] = _bot_message(notice)
+            await self._process(127, "message", new_command)
+            self.assertIn("Сохранено", reply.await_args.args[0])
+        note, = self.folder.iterdir()
+        self.assertEqual(note.read_text(encoding="utf-8"), "Отдельная запись")
 
 
 class TelegramPollingTest(TestCase):

@@ -1,5 +1,6 @@
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import PurePosixPath
 from textwrap import shorten
@@ -16,6 +17,7 @@ _WORD = re.compile(r"[^\W_]+")
 _REVIEW_CHARS = 400
 MAX_SEARCH_EXCERPTS = 3
 _QUERY_FILLER = {"когда", "последний", "последняя", "последнее", "найди", "поищи", "заметки", "записи"}
+_IDEA_FILLER = {"хочу", "идея", "надо", "нужно", "сделать", "чтобы", "можно", "давай", "перед", "после"}
 _LAST_EVENT = re.compile(
     r"\bкогда\b.*\bпоследн\w*\s+(?:раз|разговор\w*|встреч\w*|созвон\w*|общение|переписк\w*)\b",
     re.IGNORECASE | re.DOTALL,
@@ -39,12 +41,43 @@ _RELATIVE_DATE = re.compile(
     rf"\b(?:вчера|позавчера|на\s+прошлой\s+неделе|\d{{1,2}}\s+(?:{'|'.join(_MONTHS)})|\d{{1,2}}[./]\d{{1,2}})\b",
     re.IGNORECASE,
 )
+type FindingKind = Literal["discussed", "attempted", "applied", "implemented"]
+type EvidenceStance = Literal["confirmed", "denied", "uncertain"]
+
+
+_PLANNED_FINDING = re.compile(
+    r"\b(?:планиру\w*|запланирова\w*|собира(?:юсь|лся|лась|лись)|"
+    r"хочу|хотел[аи]?|предстоит|надо|нужно|стоит|предложил[аи]?|решил[аи]?|было\s+бы)\s+\w+|"
+    r"\b(?:план|идея|задача)\s*:",
+    re.IGNORECASE,
+)
+_EXPLICIT_NEGATION = re.compile(r"\b(?:не|нет|никогда|отказ\w*|отмен\w*)\b", re.IGNORECASE)
+_FINDING_VERBS: dict[FindingKind, str] = {
+    "discussed": r"обсужда\w*|обсуди\w*",
+    "attempted": r"пробовал\w*|попроб\w*|пытал\w*",
+    "applied": r"применял\w*|применил\w*|использовал\w*|использую|пользуюсь",
+    "implemented": r"реализова\w*|внедри\w*|завершил\w*|доделал\w*|доработал\w*|сделал\w*|готов[аоы]?",
+}
+_IMPLEMENTATION_PROOF = re.compile(
+    r"\b(?:реализовал[аи]?|реализован[аоы]?|внедрил[аи]?|внедр[её]н[аоы]?|"
+    r"сделал[аи]?|сделан[аоы]?|написал[аи]?|настроил[аи]?|добавил[аи]?|"
+    r"доработал[аи]?|доделал[аи]?|завершил[аи]?|заверш[её]н[аоы]?|"
+    r"запустил[аи]?|готов[аоы]?|работает)\b",
+    re.IGNORECASE,
+)
+_OTHER_AUTHOR = re.compile(
+    r"\b(?:коллег[аи]\w*|команд[аы]\w*|автор\w*|они|он[аи]?|партн[её]р\w*)\b", re.IGNORECASE,
+)
+_NO_OVERLAP = re.compile(r"\s*(?:ничего(?:\s+общего)?|нет(?:\s+совпадений)?|совпадений\s+нет)[.!]?\s*", re.IGNORECASE)
 
 
 class SearchRequest(BaseModel):
     """Передаёт текст явного запроса к хранилищу."""
 
     query: str
+    history: bool = False
+    compare: bool = False
+    exclude_path: str | None = None
 
 
 class SearchExcerpt(BaseModel):
@@ -56,6 +89,18 @@ class SearchExcerpt(BaseModel):
     end_line: int
     text: str
     related_from: str | None = None
+    finding: FindingKind | None = None
+    stance: EvidenceStance = "uncertain"
+    overlap: str = ""
+    difference: str = ""
+
+
+class SearchFinding(BaseModel):
+    """Связывает вывод о действии с номерами подтверждающих цитат в выдаче."""
+
+    kind: FindingKind
+    status: Literal["confirmed", "denied", "uncertain", "conflicting"]
+    sources: tuple[int, ...] = ()
 
 
 class NoteSearchResult(BaseModel):
@@ -65,6 +110,7 @@ class NoteSearchResult(BaseModel):
     excerpts: tuple[SearchExcerpt, ...] = ()
     answer: str | None = None
     detail: str = ""
+    findings: tuple[SearchFinding, ...] = ()
 
 
 class EvidenceCandidate(BaseModel):
@@ -82,6 +128,8 @@ class EvidenceRequest(BaseModel):
 
     query: str
     candidates: tuple[EvidenceCandidate, ...]
+    history: bool = False
+    compare: bool = False
 
 
 class EvidenceQuote(BaseModel):
@@ -89,6 +137,10 @@ class EvidenceQuote(BaseModel):
 
     source: int = Field(strict=True)
     quote: str
+    finding: FindingKind | None = None
+    stance: EvidenceStance = "uncertain"
+    overlap: str = ""
+    difference: str = ""
 
 
 class EvidenceAnswer(BaseModel):
@@ -119,6 +171,20 @@ class SearchSources(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifiedQuote:
+    """Хранит проверенные координаты цитаты и оценку её содержания."""
+
+    source: int
+    start: int
+    end: int
+    event_date: tuple[date, str] | None
+    finding: FindingKind | None
+    stance: EvidenceStance
+    overlap: str
+    difference: str
+
+
 class NoteSearch:
     """Подбирает короткую выдачу для явного запроса к Obsidian."""
 
@@ -138,82 +204,209 @@ class NoteSearch:
         try:
             hits = self._search.search(
                 query, limit=6, vault=self._sources.vault_identity, related_limit=2, lexical=True,
+                exclude_path=request.exclude_path,
             )
         except IndexingError as error:
             return NoteSearchResult(kind="unavailable", detail=str(error))
         except OSError:
             return NoteSearchResult(kind="unavailable", detail="Проверь доступность PostgreSQL.")
 
-        hits = [hit for hit in hits if self._sources.has_markdown(hit.chunk.path)]
+        hits = [
+            hit for hit in hits
+            if hit.chunk.path != request.exclude_path and self._sources.has_markdown(hit.chunk.path)
+        ]
         if not hits:
             return NoteSearchResult(kind="empty")
         query_terms = {
-            word[:4] for word in _WORD.findall(query.casefold()) if len(word) >= 4 and word not in _QUERY_FILLER
+            word[:4] for word in _WORD.findall(query.casefold())
+            if len(word) >= 4 and word not in _QUERY_FILLER and (not request.compare or word not in _IDEA_FILLER)
         }
         candidates = tuple(
             EvidenceCandidate(
                 source=number, title=hit.title[:100], path=hit.chunk.path[-160:],
                 headings=tuple(heading[:90] for heading in hit.chunk.headings[-2:]),
-                text=_review_text(hit.chunk.text, query_terms),
+                text=_comparison_text(hit.chunk.text, query_terms) if request.compare else _review_text(
+                    hit.chunk.text, query_terms,
+                ),
             )
             for number, hit in enumerate(hits, 1)
         )
+        requested = () if request.compare else _requested_findings(query)
+        last_event = not request.compare and _LAST_EVENT.search(query) is not None
+        history = not last_event and (request.compare or request.history or bool(requested))
         try:
-            review = self._review(EvidenceRequest(query=query, candidates=candidates))
+            review = self._review(EvidenceRequest(
+                query=query, candidates=candidates, history=history, compare=request.compare,
+            ))
         except EvidenceModelError as error:
             return NoteSearchResult(kind="unavailable", detail=str(error))
 
-        last_event = _LAST_EVENT.search(query) is not None
         verified = []
         for match in review.matches:
-            if not 1 <= match.source <= len(hits):
+            source = _quote_source(candidates, match, ignore_case=request.compare)
+            if source is None:
                 continue
-            text = hits[match.source - 1].chunk.text
-            quote = _find_quote(text, match.quote)
+            text = hits[source - 1].chunk.text
+            quote = _find_quote(text, match.quote, ignore_case=request.compare)
             if quote is None:
                 continue
+            start, end = quote.start(), quote.end()
             event_date = None
+            stance = match.stance
+            overlap = match.overlap
             if last_event:
-                context = _quote_sentence(text, quote)
+                sentence_start, sentence_end = _sentence_bounds(text, quote)
+                context = text[sentence_start:sentence_end]
                 if _UNCONFIRMED_EVENT.search(context):
                     continue
-                event_date = _event_date(context, candidates[match.source - 1])
-            verified.append((match.source, quote, event_date))
+                event_date = _event_date(context, candidates[source - 1])
+            finding = match.finding if history and not last_event else None
+            if request.compare:
+                start, end = _sentence_bounds(text, quote)
+                context = text[start:end]
+                if _NO_OVERLAP.fullmatch(overlap):
+                    continue
+                if not overlap.strip():
+                    shared = {word[:4] for word in _WORD.findall(context.casefold())} & query_terms
+                    if len(shared) < 2:
+                        continue
+                    overlap = context
+                finding, stance = _comparison_proof(context)
+            elif finding is not None:
+                start, end = _sentence_bounds(text, quote)
+                context = text[start:end]
+                stance = _checked_stance(finding, stance, context)
+                if stance is None:
+                    continue
+            difference = _comparison_difference(match, query, text[start:end]) if request.compare else ""
+            verified.append(_VerifiedQuote(source, start, end, event_date, finding, stance, overlap, difference))
+        conflicts: set[FindingKind] = set()
         if last_event:
-            verified.sort(key=lambda item: item[2][0] if item[2] else date.min, reverse=True)
+            verified.sort(key=lambda item: item.event_date[0] if item.event_date else date.min, reverse=True)
+        else:
+            positive = {item.finding for item in verified if item.finding is not None and item.stance == "confirmed"}
+            negative = {item.finding for item in verified if item.finding is not None and item.stance == "denied"}
+            conflicts = positive & negative
+            verified.sort(key=lambda item: item.finding not in conflicts or item.stance == "uncertain")
 
         excerpts = []
         selected = {}
-        used_paths = set()
+        used_sources = set()
         answer = None
         related = 0
-        for source, quote, event_date in verified:
-            hit = hits[source - 1]
+        for item in verified:
+            hit = hits[item.source - 1]
             chunk = hit.chunk
             linked = hit.related_from is not None
-            if chunk.path in used_paths or (linked and related >= 2):
+            key = (chunk.path, None, "uncertain") if request.compare else (chunk.path, item.finding, item.stance)
+            if key in used_sources or (linked and related >= 2):
                 continue
+            quote_text = chunk.text[item.start:item.end]
             excerpts.append(SearchExcerpt(
                 title=hit.title, path=chunk.path,
-                start_line=chunk.start_line + len(_NEWLINE.findall(chunk.text[:quote.start()])),
-                end_line=chunk.start_line + len(_NEWLINE.findall(chunk.text[:quote.end()])),
-                text=shorten(quote.group(), width=260, placeholder="…"), related_from=hit.related_from,
+                start_line=chunk.start_line + len(_NEWLINE.findall(chunk.text[:item.start])),
+                end_line=chunk.start_line + len(_NEWLINE.findall(chunk.text[:item.end])),
+                text=shorten(quote_text, width=260, placeholder="…"), related_from=hit.related_from,
+                finding=item.finding, stance=item.stance,
+                overlap=shorten(item.overlap, width=220, placeholder="…"),
+                difference=shorten(item.difference, width=220, placeholder="…"),
             ))
-            selected[source] = quote.group()
-            if answer is None and event_date is not None:
-                answer = event_date[1]
-            used_paths.add(chunk.path)
+            selected[item.source] = quote_text
+            if answer is None and item.event_date is not None:
+                answer = item.event_date[1]
+            used_sources.add(key)
             related += linked
             if len(excerpts) == MAX_SEARCH_EXCERPTS:
                 break
 
-        if not last_event and review.answer is not None and review.answer.source in selected:
+        findings = () if last_event else _findings(excerpts, requested, conflicts)
+        can_answer = not findings or (
+            re.search(r"\bкогда\b", query, re.IGNORECASE)
+            and all(finding.status == "confirmed" for finding in findings)
+        )
+        if not last_event and can_answer and review.answer is not None and review.answer.source in selected:
             candidate = candidates[review.answer.source - 1]
             answer = _verified_answer(review.answer.text, selected[review.answer.source], candidate)
         if not excerpts:
             return NoteSearchResult(kind="empty")
         detail = "В этих фрагментах не удалось подтвердить точную дату." if last_event and answer is None else ""
-        return NoteSearchResult(kind="found", excerpts=tuple(excerpts), answer=answer, detail=detail)
+        return NoteSearchResult(kind="found", excerpts=tuple(excerpts), answer=answer, detail=detail, findings=findings)
+
+
+def _comparison_proof(sentence: str) -> tuple[FindingKind | None, EvidenceStance]:
+    """Ищет явное выполнение в том предложении, которое подтвердило совпадение."""
+    proof = _IMPLEMENTATION_PROOF.search(sentence)
+    if proof is None or _OTHER_AUTHOR.search(sentence[:proof.start()]):
+        return None, "uncertain"
+    before = sentence[:proof.start()]
+    if re.search(r"\bне\s+(?:(?:успел[аи]?|удалось)\s+)?$", before, re.IGNORECASE):
+        return "implemented", "denied"
+    if _PLANNED_FINDING.search(before) or _EXPLICIT_NEGATION.search(before):
+        return "implemented", "uncertain"
+    return "implemented", "confirmed"
+
+
+def _comparison_difference(match: EvidenceQuote, idea: str, context: str) -> str:
+    """Принимает цитируемую деталь идеи, если она не повторяет общий фрагмент."""
+    difference = " ".join(match.difference.split()).strip(" .!?…")
+    if not difference or difference.casefold() not in " ".join(idea.casefold().split()):
+        return ""
+    shared = {word[:2] for word in _WORD.findall(f"{match.overlap} {context}".casefold())}
+    for part in re.split(r"[,;]|\s+и\s+", difference, flags=re.IGNORECASE):
+        keywords = {
+            word[:2] for word in _WORD.findall(part.casefold()) if len(word) >= 4 and word not in _IDEA_FILLER
+        }
+        if keywords - shared:
+            return part.strip()
+    return ""
+
+
+def _checked_stance(kind: FindingKind, stance: EvidenceStance, sentence: str) -> EvidenceStance | None:
+    """Ослабляет утверждение, когда целое предложение описывает намерение или отрицание."""
+    if stance == "denied" and not _EXPLICIT_NEGATION.search(sentence):
+        return None
+    verbs = _FINDING_VERBS[kind]
+    if stance != "confirmed":
+        return stance
+    plan = _PLANNED_FINDING.search(sentence)
+    if (plan and not re.search(rf"\b(?:{verbs})\b", sentence[:plan.start()], re.IGNORECASE)) or re.search(
+        rf"\bне\s+(?:(?:успел[аи]?|удалось)\s+)?(?:{verbs})\b", sentence, re.IGNORECASE,
+    ):
+        return "uncertain"
+    return stance
+
+
+def _requested_findings(query: str) -> tuple[FindingKind, ...]:
+    """Находит явно запрошенные типы действий."""
+    return tuple(
+        kind for kind, verbs in _FINDING_VERBS.items()
+        if re.search(rf"\b(?:{verbs})\b", query, re.IGNORECASE)
+    )
+
+
+def _findings(
+    excerpts: list[SearchExcerpt], requested: tuple[FindingKind, ...], conflicts: set[FindingKind]
+) -> tuple[SearchFinding, ...]:
+    """Сводит подтверждения по каждому действию, сохраняя обе стороны разногласия."""
+    grouped: dict[FindingKind, list[tuple[int, EvidenceStance]]] = {}
+    for number, excerpt in enumerate(excerpts, 1):
+        if excerpt.finding is not None:
+            grouped.setdefault(excerpt.finding, []).append((number, excerpt.stance))
+
+    for kind in requested:
+        grouped.setdefault(kind, [])
+
+    findings = []
+    for kind, evidence in grouped.items():
+        confirmed = tuple(number for number, stance in evidence if stance == "confirmed")
+        denied = tuple(number for number, stance in evidence if stance == "denied")
+        if kind in conflicts:
+            findings.append(SearchFinding(kind=kind, status="conflicting", sources=tuple(sorted(confirmed + denied))))
+        elif confirmed or denied:
+            findings.append(SearchFinding(kind=kind, status="confirmed" if confirmed else "denied", sources=confirmed or denied))
+        else:
+            findings.append(SearchFinding(kind=kind, status="uncertain", sources=tuple(number for number, _ in evidence)))
+    return tuple(findings)
 
 
 def _review_text(text: str, terms: set[str]) -> str:
@@ -231,6 +424,25 @@ def _review_text(text: str, terms: set[str]) -> str:
         key=lambda offset: len({term for position, term in hits if offset <= position < offset + _REVIEW_CHARS}),
     )
     return text[start : start + _REVIEW_CHARS]
+
+
+def _comparison_text(text: str, terms: set[str]) -> str:
+    """Выделяет предложение с несколькими словами идеи или оставляет исходный фрагмент."""
+    excerpt = _review_text(text, terms)
+    if excerpt != text:
+        return excerpt
+    ends = [0, *(match.end() for match in _SENTENCE_END.finditer(excerpt)), len(excerpt)]
+    sentences = [excerpt[start:end] for start, end in zip(ends, ends[1:]) if end > start]
+    if not sentences:
+        return excerpt
+    scored = [
+        (len({word[:4] for word in _WORD.findall(sentence.casefold())} & terms), sentence)
+        for sentence in sentences
+    ]
+    score, best = max(scored, key=lambda item: item[0])
+    if score >= 2 and sum(count == score for count, _ in scored) == 1:
+        return best.strip()
+    return excerpt
 
 
 def _event_date(quote: str, candidate: EvidenceCandidate) -> tuple[date, str] | None:
@@ -255,22 +467,45 @@ def _event_date(quote: str, candidate: EvidenceCandidate) -> tuple[date, str] | 
     return None
 
 
-def _quote_sentence(text: str, quote: re.Match[str]) -> str:
-    """Читает предложение целиком, чтобы цитата не скрывала отрицание или план."""
+def _sentence_bounds(text: str, quote: re.Match[str]) -> tuple[int, int]:
+    """Находит границы предложения, чтобы цитата не скрывала отрицание или план."""
     start = max((end.end() for end in _SENTENCE_END.finditer(text, 0, quote.start())), default=0)
+    while start < quote.start() and text[start].isspace():
+        start += 1
     end = quote.end()
-    if text[end - 1] in ".!?" and (end == len(text) or text[end].isspace()):
-        return text[start:end]
-    stop = _SENTENCE_END.search(text, end)
-    return text[start : stop.end() if stop else len(text)]
+    if text[end - 1] not in ".!?" or (end < len(text) and not text[end].isspace()):
+        stop = _SENTENCE_END.search(text, end)
+        end = stop.end() if stop else len(text)
+    while text[end - 1].isspace():
+        end -= 1
+    return start, end
 
 
-def _find_quote(text: str, quote: str) -> re.Match[str] | None:
-    """Находит дословную цитату, допуская выравнивание пробелов и переводов строк."""
+def _find_quote(text: str, quote: str, *, ignore_case: bool = False) -> re.Match[str] | None:
+    """Находит цитату в источнике с учётом допустимых отличий в пробелах и регистре."""
     words = quote.split()
     if not words or not 8 <= len(quote) <= 400:
         return None
-    return re.search(r"\s+".join(map(re.escape, words)), text)
+    pattern = r"\s+".join(map(re.escape, words))
+    match = re.search(pattern, text)
+    if match is None and ignore_case:
+        return re.search(pattern, text, flags=re.IGNORECASE)
+    return match
+
+
+def _quote_source(
+    candidates: tuple[EvidenceCandidate, ...], match: EvidenceQuote, *, ignore_case: bool = False
+) -> int | None:
+    """Исправляет номер цитаты, только если она встречается в одном присланном фрагменте."""
+    if not 1 <= match.source <= len(candidates):
+        return None
+    if _find_quote(candidates[match.source - 1].text, match.quote, ignore_case=ignore_case):
+        return match.source
+    sources = [
+        candidate.source for candidate in candidates
+        if _find_quote(candidate.text, match.quote, ignore_case=ignore_case)
+    ]
+    return sources[0] if len(sources) == 1 else None
 
 
 def _verified_answer(answer: str, quote: str, candidate: EvidenceCandidate) -> str | None:

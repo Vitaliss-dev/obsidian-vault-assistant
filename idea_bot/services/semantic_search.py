@@ -146,6 +146,7 @@ class VectorStore(Protocol):
     def nearest(
         self, model: EmbeddingIdentity, embedding: list[float], limit: int, *,
         vault: str | None = None, related_limit: int = 0, keywords: str | None = None,
+        exclude_path: str | None = None,
     ) -> list[SearchHit]:
         """Возвращает ближайшие фрагменты для указанной версии модели и хранилища."""
         ...
@@ -262,7 +263,7 @@ class SemanticSearch:
 
     def search(
         self, query: str, *, limit: int = 5, vault: str | None = None,
-        related_limit: int = 0, lexical: bool = False,
+        related_limit: int = 0, lexical: bool = False, exclude_path: str | None = None,
     ) -> list[SearchHit]:
         """Ищет фрагменты по запросу и возвращает источники."""
         query = query.strip()
@@ -277,7 +278,7 @@ class SemanticSearch:
             raise IndexingError("Версия модели изменилась во время поиска. Повтори запрос.")
         return self._store.nearest(
             model, vector, limit, vault=vault, related_limit=related_limit,
-            keywords=query if lexical else None,
+            keywords=query if lexical else None, exclude_path=exclude_path,
         )
 
     def _batches(self, sources: MarkdownSources, model: EmbeddingIdentity) -> Iterator[IndexBatch]:

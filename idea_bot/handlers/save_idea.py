@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+from collections.abc import Callable
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,13 +9,15 @@ from textwrap import shorten
 from typing import cast
 
 from httpx import ConnectError, ConnectTimeout, PoolTimeout
-from telegram import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from telegram import CallbackQuery, CopyTextButton, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ChatType, ParseMode
 from telegram.error import NetworkError, TelegramError
 from telegram.ext import CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from idea_bot.services.drafts import DraftChoice, DraftService
-from idea_bot.services.idea_workflow import IdeaInput, IdeaReply, IdeaWorkflow, explicit_search_query
+from idea_bot.repositories.message_journal import MessageJournal
+from idea_bot.repositories.obsidian import obsidian_uri
+from idea_bot.services.drafts import Draft, DraftChoice, DraftService
+from idea_bot.services.idea_workflow import IdeaInput, IdeaReply, IdeaWorkflow, explicit_search_query, standalone_request
 from idea_bot.services.note_search import NoteSearchResult
 from idea_bot.services.transcribe_voice import TranscriptionError, VoiceTranscriber
 
@@ -22,6 +25,19 @@ from idea_bot.services.transcribe_voice import TranscriptionError, VoiceTranscri
 _LOGGER = logging.getLogger(__name__)
 _RETRY_SAVE = "retry_save_idea"
 _DRAFT_ACTION = re.compile(r"\Adraft:(?P<choice>original|revision|cancel):(?P<id>[0-9a-f]{32})\Z")
+_DRAFT_CHANGE = re.compile(
+    r"\Adraft:(?P<action>retry|targets|target|apply):(?P<id>[0-9a-f]{32})(?::(?P<token>[0-9a-f]{12}))?\Z"
+)
+_UNDO_ACTION = re.compile(r"\Aundo:(?P<message>[1-9][0-9]{0,18})(?::(?P<token>[0-9a-f]{12}))?\Z")
+_UNDO_REQUEST = re.compile(
+    r"\s*(?:пожалуйста[,]?\s+)?отмени(?:те)?\s+последнее\s+создание[\s.!?…]*", re.IGNORECASE,
+)
+_FINDING_LABELS = {
+    "discussed": ("Обсуждение", "Обсуждал", "не обсуждал"),
+    "attempted": ("Попытка", "Пробовал", "не пробовал"),
+    "applied": ("Применение", "Применял", "не применял"),
+    "implemented": ("Реализация", "Реализовал", "не реализовал"),
+}
 
 
 async def _send_search_reply(message: Message, text: str, *, formatted: bool = False, quote: bool = False) -> bool:
@@ -67,16 +83,29 @@ async def _reply_with_search(message: Message, result: NoteSearchResult) -> None
     text = f"По найденной записи — {escape(result.answer)}\n\n" if result.answer is not None else ""
     if result.detail:
         text += f"{escape(result.detail)}\n\n"
+    if result.findings:
+        conclusions = []
+        for finding in result.findings:
+            topic, affirmative, negative = _FINDING_LABELS[finding.kind]
+            statement = {
+                "confirmed": affirmative,
+                "denied": f"{topic} — в заметке указано, что {negative}",
+                "conflicting": f"{topic} — источники расходятся",
+                "uncertain": f"{topic} — подтверждения в найденных записях нет",
+            }[finding.status]
+            citations = "".join(f" [{number}]" for number in finding.sources)
+            conclusions.append(f"{statement}{citations}")
+        text += "По найденным записям\n" + "\n".join(conclusions) + "\n\n"
     text += "Фрагменты из Obsidian"
     quote = True
-    for excerpt in result.excerpts:
+    for number, excerpt in enumerate(result.excerpts, 1):
         title = escape(shorten(excerpt.title, width=100, placeholder="…"))
         path = excerpt.path
         if len(path) > 300:
             path = f"{path[:145]}…{path[-145:]}"
         prefix = "Связанная заметка · " if excerpt.related_from else ""
         entry = (
-            f"{prefix}<b>{title}</b>\n<code>{escape(path)}</code>, "
+            f"[{number}] {prefix}<b>{title}</b>\n<code>{escape(path)}</code>, "
             f"строки {excerpt.start_line}–{excerpt.end_line}\n{escape(excerpt.text)}"
         )
         if len(text) + len(entry) > 2000:
@@ -90,9 +119,63 @@ async def _reply_with_search(message: Message, result: NoteSearchResult) -> None
         _LOGGER.info("Поиск по сообщению %s вернул %s фрагментов.", message.message_id, len(result.excerpts))
 
 
+def _draft_buttons(draft_id: str, draft: Draft) -> InlineKeyboardMarkup:
+    """Показывает действия, доступные после поиска похожих идей."""
+    similar = draft.similar
+    has_revision = draft.revision is not None
+    create = "Создать новую" if similar is not None else "Сохранить мои слова"
+    original = f"{create} · мои слова" if similar is not None and has_revision else create
+    rows = [[InlineKeyboardButton(original, callback_data=f"draft:original:{draft_id}")]]
+    if has_revision:
+        rows.insert(0, [InlineKeyboardButton(
+            "Создать новую · редакция" if similar is not None else "Сохранить этот вариант",
+            callback_data=f"draft:revision:{draft_id}",
+        )])
+    if similar is not None and similar.excerpts:
+        rows.append([InlineKeyboardButton("Дополнить найденную", callback_data=f"draft:targets:{draft_id}")])
+    if similar is not None and similar.kind == "unavailable":
+        rows.append([InlineKeyboardButton("Повторить поиск", callback_data=f"draft:retry:{draft_id}")])
+    rows.append([InlineKeyboardButton("Отмена", callback_data=f"draft:cancel:{draft_id}")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _show_similar(message: Message, result: NoteSearchResult, vault_name: Path) -> None:
+    """Показывает сравнение с проверенными цитатами и ссылками на заметки."""
+    if not result.excerpts:
+        return
+    for number, item in enumerate(result.excerpts, 1):
+        link = obsidian_uri(vault_name, item.path)
+        if item.finding == "implemented" and item.stance == "confirmed":
+            proof = "Реализация подтверждена цитатой."
+        elif item.finding == "implemented" and item.stance == "denied":
+            proof = "В заметке сказано, что реализация не завершена."
+        elif item.finding is not None and item.stance == "confirmed":
+            proof = f"Подтверждается этап «{_FINDING_LABELS[item.finding][0].lower()}». Реализация не подтверждена."
+        else:
+            proof = "Реализация по этому фрагменту не подтверждена."
+        markup = None
+        link_text = ""
+        if len(link) <= 256:
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("Скопировать ссылку", copy_text=CopyTextButton(link))]])
+        elif len(link) <= 2700:
+            link_text = f"\n<code>{escape(link)}</code>"
+        section = (
+            f"<b>Похожая заметка {number}. {escape(shorten(item.title, width=100, placeholder='…'))}</b>\n"
+            f"Совпадает: {escape(item.overlap or item.text)}\n"
+            f"Новое: {escape(item.difference or 'по этому фрагменту не удалось выделить отдельную деталь.')}\n"
+            f"{proof}\n«{escape(item.text)}»{link_text}"
+        )
+        await message.reply_text(section, parse_mode=ParseMode.HTML, reply_markup=markup)
+        if len(link) > 2700:
+            for start in range(0, len(link), 3500):
+                await message.reply_text(f"<code>{escape(link[start:start + 3500])}</code>", parse_mode=ParseMode.HTML)
+
+
 def save_idea_handlers(
-    owner_id: int, workflow: IdeaWorkflow, transcriber: VoiceTranscriber, drafts: DraftService
-) -> tuple[CommandHandler, MessageHandler, CallbackQueryHandler, CallbackQueryHandler]:
+    owner_id: int, workflow: IdeaWorkflow, transcriber: VoiceTranscriber, drafts: DraftService, *,
+    journal: MessageJournal | None = None, vault: Path | None = None, vault_name: Path | None = None,
+    refresh: Callable[[], None] | None = None,
+) -> tuple[CommandHandler | MessageHandler | CallbackQueryHandler, ...]:
     """Возвращает обработчики поиска, идей, выбора под черновиком и повторной записи."""
 
     async def reply_with_result(message: Message, result: IdeaReply, *, source_id: str | None = None) -> None:
@@ -109,12 +192,28 @@ def save_idea_handlers(
 
         if result.kind == "saved":
             assert result.path is not None
+            markup = None
+            if source_id is not None and journal is not None:
+                if await asyncio.to_thread(journal.creation_cancelled, source_id, vault=vault):
+                    if refresh is not None:
+                        refresh()
+                    await message.reply_text("Создание этой заметки уже отменено.")
+                    return
+                markup = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Отменить создание", callback_data=f"undo:{source_id.rsplit(':', 1)[-1]}")
+                ]])
             # Форматирование как код защищает имя файла от автоматической ссылки Telegram.
             await message.reply_text(
                 f"Сохранено: <code>{escape(result.path.name)}</code>",
-                parse_mode=ParseMode.HTML,
+                parse_mode=ParseMode.HTML, reply_markup=markup,
             )
             _LOGGER.info("Сообщение %s обработано. Заметка сохранена.", message.message_id)
+            if refresh is not None:
+                refresh()
+            if result.text and vault is not None and vault_name is not None:
+                exclude = result.path.resolve().relative_to(vault.resolve()).as_posix()
+                similar = await asyncio.to_thread(workflow.compare, result.text, exclude_path=exclude)
+                await _show_similar(message, similar, vault_name)
             return
 
         assert source_id is not None
@@ -130,16 +229,16 @@ def save_idea_handlers(
                 return
             draft_id, draft = prepared
             reply = f"Черновик\n\n{draft.original}"
-            buttons = [
-                [InlineKeyboardButton("Сохранить мои слова", callback_data=f"draft:original:{draft_id}")],
-                [InlineKeyboardButton("Отмена", callback_data=f"draft:cancel:{draft_id}")],
-            ]
             if draft.revision is not None:
                 reply = f"Черновик\n\nТвои слова\n{draft.original}\n\nПредложенная редакция\n{draft.revision}"
-                buttons.insert(0, [
-                    InlineKeyboardButton("Сохранить этот вариант", callback_data=f"draft:revision:{draft_id}")
-                ])
-            markup = InlineKeyboardMarkup(buttons)
+            if draft.similar is not None:
+                if draft.similar.kind == "unavailable":
+                    reply += "\n\nПоиск похожих заметок сейчас недоступен."
+                elif not draft.similar.excerpts:
+                    reply += "\n\nПохожих заметок не найдено."
+                elif vault_name is not None:
+                    await _show_similar(message, draft.similar, vault_name)
+            markup = _draft_buttons(draft_id, draft)
 
         # Короткие части помещаются в сообщение Telegram даже с эмодзи.
         for start in range(0, len(reply), 2000):
@@ -193,10 +292,6 @@ def save_idea_handlers(
                 target = None
                 if replied is not None and replied.from_user is not None and replied.from_user.id == context.bot.id:
                     target = await asyncio.to_thread(drafts.find_reply, scope, replied.message_id)
-                if target is not None and target.closed:
-                    await reply_with_result(message, IdeaReply("unavailable"))
-                    return
-
                 if message.voice is None:
                     text = message.text or ""
                 else:
@@ -210,6 +305,19 @@ def save_idea_handlers(
                         )
                         return
                     text = transcript
+
+                if journal is not None and _UNDO_REQUEST.fullmatch(text):
+                    try:
+                        creation = await asyncio.to_thread(journal.bind_latest_creation, scope, source_id)
+                        await undo_creation(message, creation)
+                    except OSError:
+                        await message.reply_text("Не удалось отменить создание. Повтори просьбу.")
+                    return
+                if target is not None and target.closed and not standalone_request(
+                    text, from_voice=message.voice is not None,
+                ):
+                    await reply_with_result(message, IdeaReply("unavailable"))
+                    return
 
                 request = IdeaInput(text=text, source_id=source_id, from_voice=message.voice is not None)
                 if replied is not None and replied.from_user is not None and replied.from_user.id == owner_id:
@@ -307,8 +415,129 @@ def save_idea_handlers(
 
         if result.kind == "cancelled":
             await notice.reply_text("Запись отменена.")
+        elif result.kind == "updated":
+            await show_updated(notice, result.path)
         else:
-            await reply_with_result(notice, IdeaReply("saved", path=result.path))
+            await reply_with_result(notice, IdeaReply("saved", path=result.path), source_id=result.source_id)
+
+    async def show_updated(notice: Message, path: Path | None) -> None:
+        """Сообщает о дополнении и запускает фоновую сверку индекса."""
+        assert path is not None
+        if refresh is not None:
+            refresh()
+        await notice.reply_text(f"Дополнено: <code>{escape(path.as_posix())}</code>", parse_mode=ParseMode.HTML)
+
+    async def change_draft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Открывает выбор заметки, показывает дополнение или применяет подтверждение."""
+        query, match = update.callback_query, context.match
+        if query is None or match is None:
+            return
+        notice = await callback_message(query, context.bot.id, "Черновик недоступен.")
+        if notice is None:
+            return
+        await acknowledge(query)
+        action, draft_id, token = match.group("action", "id", "token")
+        try:
+            result = await asyncio.to_thread(
+                drafts.change, draft_id, f"{context.bot.id}:{notice.chat_id}", action, token,
+            )
+        except OSError as error:
+            _LOGGER.warning("Не удалось обработать дополнение или повторить поиск (%s).", type(error).__name__)
+            await notice.reply_text("Не удалось выполнить действие. Попробуй нажать кнопку ещё раз.")
+            return
+        if result.kind == "unavailable":
+            await notice.reply_text("Этот выбор уже закрыт или недоступен.")
+        elif result.kind == "updated":
+            await show_updated(notice, result.path)
+        elif result.kind == "preview":
+            addition = result.addition
+            assert addition is not None
+            heading = "Черновик дополнения\n"
+            path_end = len(heading) + len(addition.path)
+            text = f"{heading}{addition.path}\n\n{addition.text}"
+            markup = InlineKeyboardMarkup([
+                [InlineKeyboardButton("Подтвердить дополнение", callback_data=f"draft:apply:{draft_id}:{addition.token}")],
+                [InlineKeyboardButton("Выбрать другую заметку", callback_data=f"draft:targets:{draft_id}")],
+                [InlineKeyboardButton("Отмена", callback_data=f"draft:cancel:{draft_id}")],
+            ])
+            for start in range(0, len(text), 2000):
+                end = start + 2000
+                code_start, code_end = max(start, len(heading)), min(end, path_end)
+                if code_start < code_end:
+                    part = (
+                        f"{escape(text[start:code_start])}<code>{escape(text[code_start:code_end])}</code>"
+                        f"{escape(text[code_end:end])}"
+                    )
+                else:
+                    part = escape(text[start:end])
+                await notice.reply_text(
+                    part, parse_mode=ParseMode.HTML, reply_markup=markup if end >= len(text) else None,
+                )
+        else:
+            draft = result.draft
+            assert draft is not None and draft.similar is not None
+            similar = draft.similar
+            if action == "targets" and similar.excerpts:
+                options = [[InlineKeyboardButton(
+                    shorten(item.title, width=54, placeholder="…"),
+                    callback_data=f"draft:target:{draft_id}:{drafts.target_key(item.path)}",
+                )] for item in similar.excerpts]
+                options.append([InlineKeyboardButton("Отмена", callback_data=f"draft:cancel:{draft_id}")])
+                await notice.reply_text("Какую заметку дополнить?", reply_markup=InlineKeyboardMarkup(options))
+                return
+            if result.kind == "changed":
+                text = "Заметка изменилась или недоступна. Выбери её снова, чтобы подготовить дополнение."
+            elif similar.kind == "unavailable":
+                text = "Поиск похожих заметок сейчас недоступен."
+            elif not similar.excerpts:
+                text = "Похожих заметок не найдено."
+            else:
+                if vault_name is not None:
+                    await _show_similar(notice, similar, vault_name)
+                text = "Что сделать с идеей?"
+            await notice.reply_text(text, reply_markup=_draft_buttons(draft_id, draft))
+
+    async def undo_creation(notice: Message, source_id: str | None, token: str | None = None) -> None:
+        """Отменяет конкретную запись или запрашивает согласие на перенос изменённого файла."""
+        if source_id is None or journal is None or vault is None:
+            await notice.reply_text("Нет доступной для отмены записи.")
+            return
+        result = await asyncio.to_thread(journal.undo_creation, source_id, vault, token)
+        if result.kind == "unavailable":
+            await notice.reply_text("Созданная заметка недоступна.")
+        elif result.kind == "confirm":
+            assert result.path is not None
+            message_id = source_id.rsplit(":", 1)[-1]
+            await notice.reply_text(
+                f"Заметка <code>{escape(result.path.name)}</code> могла измениться после записи. "
+                "Переместить её в корзину?",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Переместить в корзину", callback_data=f"undo:{message_id}:{result.token}")
+                ]]),
+            )
+        elif result.kind == "cancelled":
+            await notice.reply_text("Создание этой заметки уже отменено.")
+        else:
+            if refresh is not None:
+                refresh()
+            await notice.reply_text("Заметка перемещена в корзину Obsidian.")
+
+    async def undo_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Восстанавливает идентификатор создания из кнопки в личном чате."""
+        query, match = update.callback_query, context.match
+        if query is None or match is None:
+            return
+        notice = await callback_message(query, context.bot.id, "Заметка недоступна.")
+        if notice is None:
+            return
+        await acknowledge(query)
+        source_id = f"{context.bot.id}:{notice.chat_id}:{match['message']}"
+        try:
+            await undo_creation(notice, source_id, match["token"])
+        except OSError as error:
+            _LOGGER.warning("Не удалось отменить создание (%s).", type(error).__name__)
+            await notice.reply_text("Не удалось отменить создание. Попробуй нажать кнопку ещё раз.")
 
     async def retry(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Повторяет запись по исходному сообщению, на которое бот ответил с ошибкой."""
@@ -338,4 +567,6 @@ def save_idea_handlers(
         ),
         CallbackQueryHandler(retry, pattern=rf"\A{_RETRY_SAVE}\Z"),
         CallbackQueryHandler(choose_draft, pattern=_DRAFT_ACTION),
+        CallbackQueryHandler(change_draft, pattern=_DRAFT_CHANGE),
+        CallbackQueryHandler(undo_button, pattern=_UNDO_ACTION),
     )

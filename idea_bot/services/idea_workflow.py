@@ -49,7 +49,8 @@ _SEARCH_COMMAND = re.compile(
 )
 _HISTORY_QUESTION = re.compile(
     r"\A\s*(?:а\s+)?я\s+(?:это\s+)?уже\s+"
-    r"(?:делал[аи]?|пробовал[аи]?|обсуждал[аи]?|записывал[аи]?)\b(?P<topic>[^?]*)\?\s*\Z",
+    r"(?:делал|пробовал|обсуждал|записывал|применял|применил|использовал|реализовал|внедрил)[аи]?\b"
+    r"(?P<topic>[^?]*)\?\s*\Z",
     re.IGNORECASE,
 )
 _VAGUE_SEARCH_TOPIC = re.compile(
@@ -62,12 +63,17 @@ _PERSONAL_REFERENCE = re.compile(r"\b(?:я|мы|у меня|у нас|мои|м�
 _PAST_REFERENCE = re.compile(
     r"\b(?:вчера|позавчера|раньше|уже|был[аио]?|делал[аи]?|пробовал[аи]?|записывал[аи]?|"
     r"последний\s+раз|(?:общал|встречал|переписывал|видел)(?:ся|ась|ись)|"
-    r"(?:обсуждал|говорил|писал|видел)[аи]?|на\s+прошлой\s+неделе|в\s+прошлом\s+месяце)\b",
+    r"(?:обсуждал|говорил|писал|видел|попробовал|применял|применил|использовал|реализовал|внедрил|сделал)[аи]?|"
+    r"на\s+прошлой\s+неделе|в\s+прошлом\s+месяце)\b",
     re.IGNORECASE,
 )
 _QUESTION_START = re.compile(
     r"\A\s*(?:а\s+)?(?:как\w*|когда|где|что|кто|кого|кому|с\s+кем|о\s+ч[её]м|"
     r"сколько|почему|зачем|есть\s+ли)\b", re.IGNORECASE,
+)
+_FIRST_PERSON_QUESTION = re.compile(r"\A\s*(?:а\s+)?(?:не\s+)?\w+\s+ли\s+(?:я|мы)\b", re.IGNORECASE)
+_WORK_HISTORY_QUESTION = re.compile(
+    r"\A\s*(?:а\s+)?что\s+(?:я|мы)\s+(?:(?:уже|раньше)\s+)?делал[аи]?\b", re.IGNORECASE,
 )
 _SAVE_VERB = re.compile(
     r"\b(?:запиш(?:и|ите)|записать|сохран(?:и|ите|ить)|созда(?:й|йте|ть)|"
@@ -246,9 +252,19 @@ def explicit_search_query(text: str) -> str | None:
     history = _HISTORY_QUESTION.fullmatch(text)
     if history is not None:
         return "" if _VAGUE_SEARCH_TOPIC.fullmatch(history["topic"].strip()) else text.strip()
-    if _QUESTION_START.match(text) and _PERSONAL_REFERENCE.search(text) and _PAST_REFERENCE.search(text):
+    if (
+        (_QUESTION_START.match(text) or _FIRST_PERSON_QUESTION.match(text))
+        and _PERSONAL_REFERENCE.search(text)
+        and _PAST_REFERENCE.search(text)
+    ):
         return text.strip()
     return None
+
+
+def standalone_request(text: str, *, from_voice: bool) -> bool:
+    """Распознаёт команду, которая должна пройти независимо от состояния черновика."""
+    command = _VOICE_COMMAND if from_voice else _TEXT_COMMAND
+    return bool(command.match(text) or _EDIT_COMMAND.match(text) or explicit_search_query(text) is not None)
 
 
 class IdeaWorkflow:
@@ -351,7 +367,7 @@ class IdeaWorkflow:
     @staticmethod
     def _entry(state: _IdeaState) -> Literal["classify", "followup"]:
         """Использует контекст только для ответа на известный вопрос или черновик."""
-        if "previous" in state and explicit_search_query(state["text"]) is None:
+        if "previous" in state and not standalone_request(state["text"], from_voice=state["from_voice"]):
             return "followup"
         return "classify"
 
@@ -360,16 +376,20 @@ class IdeaWorkflow:
         """Преобразует результат из контрольной точки в обычный ответ сервиса."""
         data = state["reply"]
         draft = None
+        search = NoteSearchResult.model_validate(data["search"]) if "search" in data else None
         if data["kind"] == "draft":
             draft = Draft(
                 original=data["original"],
                 source_id=state["source_id"],
                 from_voice=state["from_voice"] or state.get("previous", {}).get("from_voice", False),
                 revision=data.get("revision"),
+                similar=search,
             )
         filename = data.get("filename")
-        search = NoteSearchResult.model_validate(data["search"]) if "search" in data else None
-        return IdeaReply(data["kind"], data.get("text", ""), Path(filename) if filename else None, draft, search)
+        text = data.get("text", "")
+        if data["kind"] == "saved":
+            text = data.get("original") or state.get("decision", {}).get("idea_text") or ""
+        return IdeaReply(data["kind"], text, Path(filename) if filename else None, draft, search)
 
     def _classify(self, state: _IdeaState) -> dict[str, _DecisionData]:
         """Хранит проверенное решение без привязки к формату сериализации модели."""
@@ -448,7 +468,16 @@ class IdeaWorkflow:
             first_sentence_title=state["from_voice"],
             title_generator=self._model,
         )
-        return {"reply": {"kind": "saved", "filename": str(path)}}
+        return {"reply": {"kind": "saved", "filename": str(path), "original": idea}}
+
+    def compare(self, idea: str, *, exclude_path: str | None = None) -> NoteSearchResult:
+        """Ищет похожие заметки независимо от результата записи."""
+        if self._search_notes is None:
+            return NoteSearchResult(kind="unavailable")
+        try:
+            return self._search_notes(SearchRequest(query=idea, compare=True, exclude_path=exclude_path))
+        except OSError:
+            return NoteSearchResult(kind="unavailable", detail="Проверь доступность PostgreSQL.")
 
     def _search(self, state: _IdeaState) -> _IdeaOutput:
         """Ищет источники по запросу или по теме сообщения, на которое ответили."""
@@ -462,13 +491,15 @@ class IdeaWorkflow:
         elif self._search_notes is None:
             result = NoteSearchResult(kind="unavailable")
         else:
-            result = self._search_notes(SearchRequest(query=query))
+            text = state["text"]
+            history = bool(_HISTORY_QUESTION.fullmatch(text) or _WORK_HISTORY_QUESTION.match(text))
+            result = self._search_notes(SearchRequest(query=query, history=history))
         return {"reply": {"kind": "search", "search": result.model_dump(mode="json")}}
 
     def _draft(self, state: _IdeaState) -> _IdeaOutput:
         """Готовит черновик и предлагает редакцию для свободной идеи."""
         return self._preview(
-            state["text"], revise=state["decision"]["intent"] == "idea"
+            state["text"], revise=state["decision"]["intent"] == "idea", compare=True,
         )
 
     def _edit(self, state: _IdeaState) -> _IdeaOutput:
@@ -484,9 +515,9 @@ class IdeaWorkflow:
         if previous["original"] and previous["question"]:
             answer = f'{previous["question"]} {answer}'
         original = "\n\n".join(part for part in (previous["original"], answer) if part)
-        return self._preview(original, revise=True)
+        return self._preview(original, revise=True, compare=True)
 
-    def _preview(self, original: str, *, revise: bool) -> _IdeaOutput:
+    def _preview(self, original: str, *, revise: bool, compare: bool = False) -> _IdeaOutput:
         """Собирает доступные версии для выбора владельцем."""
         revision = None
         if revise:
@@ -497,7 +528,11 @@ class IdeaWorkflow:
             except IntentModelError as error:
                 _LOGGER.warning("Показываю исходный черновик. %s", error)
 
-        return {"reply": {"kind": "draft", "original": original, "revision": revision}}
+        reply: _ReplyData = {"kind": "draft", "original": original, "revision": revision}
+        if compare and self._search_notes is not None:
+            similar = self.compare(original)
+            reply["search"] = similar.model_dump(mode="json")
+        return {"reply": reply}
 
     @staticmethod
     def _clarify(state: _IdeaState) -> _IdeaOutput:

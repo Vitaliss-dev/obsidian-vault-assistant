@@ -37,11 +37,14 @@ class IdeaWorkflowTest(TestCase):
         self.assertEqual(graph.resume("idea"), draft)
         response = graph.run(IdeaInput(text="/search", source_id="quoted", from_voice=False, quoted_text=original))
         self.assertEqual(response.search.kind, "empty")
-        self.assertEqual(search.call_args_list, [call(SearchRequest(query=original))] * 2)
+        self.assertEqual(search.call_args_list, [
+            call(SearchRequest(query=original, compare=True)),
+            call(SearchRequest(query=original, history=True)), call(SearchRequest(query=original)),
+        ])
         self.repository.save.assert_not_called()
 
     def test_natural_history_question_uses_original_text_and_free_idea_stays_draft(self) -> None:
-        """Принимает вопрос о своих записях и защищает свободную идею от поиска."""
+        """Различает вопрос о своих записях и сравнение свободной идеи перед записью."""
         self.classifier.classify.return_value = IntentDecision(intent="search")
         search = Mock(return_value=NoteSearchResult(kind="empty"))
         graph = IdeaWorkflow(self.repository, self.classifier, search=search)
@@ -51,7 +54,7 @@ class IdeaWorkflowTest(TestCase):
         search.assert_called_once_with(SearchRequest(query=question))
         free = graph.run(IdeaInput(text="У меня идея чаще плавать", source_id="free", from_voice=False))
         self.assertEqual(free.kind, "draft")
-        search.assert_called_once()
+        self.assertEqual(search.call_args_list[-1], call(SearchRequest(query="У меня идея чаще плавать", compare=True)))
         self.repository.save.assert_not_called()
 
     def test_personal_question_goes_to_search_even_if_classifier_would_make_a_draft(self) -> None:
@@ -65,6 +68,11 @@ class IdeaWorkflowTest(TestCase):
         search.assert_called_once_with(SearchRequest(query=question))
         self.classifier.classify.assert_not_called()
         self.repository.save.assert_not_called()
+        stage_question = "Реализовал ли я автоматический экспорт?"
+        result = graph.run(IdeaInput(text=stage_question, source_id="stage", from_voice=False))
+        self.assertEqual(result.kind, "search")
+        self.assertEqual(search.call_args, call(SearchRequest(query=stage_question)))
+        self.classifier.classify.assert_not_called()
         unrelated = graph.run(IdeaInput(text="Когда открывается бассейн?", source_id="generic", from_voice=False))
         self.assertEqual(unrelated.kind, "ignore")
 

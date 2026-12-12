@@ -28,3 +28,29 @@ class IndexRefreshWorkerTest(TestCase):
                 worker.stop()
         self.assertGreaterEqual(len(calls), 2)
         self.assertEqual(calls[:2], [False, False])
+
+    def test_requested_refresh_starts_after_current_pass(self) -> None:
+        """Изменение во время сверки запускает следующий проход до часового интервала."""
+        started = Event()
+        release = Event()
+        refreshed = Event()
+
+        def refresh(_should_stop):
+            """Блокирует первый проход до сигнала об изменении."""
+            if started.is_set():
+                refreshed.set()
+            else:
+                started.set()
+                release.wait(timeout=2)
+            return None
+
+        worker = IndexRefreshWorker(refresh)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(timeout=2))
+            worker.request_refresh()
+            release.set()
+            self.assertTrue(refreshed.wait(timeout=2))
+        finally:
+            release.set()
+            worker.stop()
