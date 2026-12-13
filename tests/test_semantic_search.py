@@ -15,6 +15,7 @@ from idea_bot.config import EmbeddingSettings
 from idea_bot.embedding_runtime import open_embedding_model
 from idea_bot.repositories.obsidian import ObsidianRepository, VaultReadIssue
 from idea_bot.repositories.postgres import PostgresDatabase
+from idea_bot.services.note_search import EvidenceQuote, EvidenceReview, NoteSearch, SearchRequest
 from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.search_vault import obsidian_uri
 from idea_bot.services import obsidian_scan
@@ -160,6 +161,65 @@ class SemanticSearchTest(TestCase):
             hashes = dict(connection.execute("SELECT path, content_sha256 FROM obsidian_notes"))
         self.assertEqual(hashes[damaged.name], old_hash)
         self.assertEqual(hashes[good.name], sha256(good.read_bytes()).hexdigest())
+
+    def test_answers_verify_current_text_and_relocate_shifted_quote(self) -> None:
+        """Проверяет текст и координаты до фоновой публикации нового снимка."""
+        note = self.root / "Дневник.md"
+        quote = "Реализовал очередь задач."
+        note.write_text(quote + "\n")
+        self.service.build(self.sources)
+        review = EvidenceReview(matches=(EvidenceQuote(
+            source=1, quote=quote, finding="implemented", stance="confirmed",
+        ),))
+        question = SearchRequest(query="Реализовал ли я очередь задач?", history=True)
+        search = NoteSearch(self.service, self.sources, lambda _request: review)
+        note.write_text("Запись за день.\n\n" + quote + "\n")
+        shifted, = search.run(question).excerpts
+        self.assertEqual((shifted.start_line, shifted.end_line), (3, 3))
+        note.write_text("Планирую реализовать очередь задач.\n")
+        removed = search.run(question)
+        self.assertEqual(removed.kind, "empty")
+        self.assertIn("после индексации", removed.detail)
+
+    def test_refresh_isolates_a_decoded_nul_in_yaml_properties(self) -> None:
+        """Нулевой символ из YAML не отменяет обновление соседней заметки."""
+        damaged = self.root / "Ошибка YAML.md"
+        good = self.root / "Дневник.md"
+        for path in (damaged, good):
+            path.write_text("Исходный текст.\n")
+        self.service.build(self.sources)
+        old_hash = sha256(damaged.read_bytes()).hexdigest()
+        damaged.write_text('---\nключ: ["значение\\0с продолжением"]\n---\nИзменённый текст.\n')
+        good.write_text("Новая рабочая запись.\n")
+
+        stats = self.service.refresh(self.sources)
+        self.assertEqual(stats.updated, 1)
+        self.assertIn(damaged.name, stats.issues[0])
+        self.assertIn("нулевой", stats.issues[0])
+        with self.database.connect() as connection:
+            hashes = dict(connection.execute("SELECT path, content_sha256 FROM obsidian_notes"))
+        self.assertEqual(hashes[damaged.name], old_hash)
+        self.assertEqual(hashes[good.name], sha256(good.read_bytes()).hexdigest())
+
+    def test_answers_drop_unchanged_quote_after_section_topic_changes(self) -> None:
+        """Классификация по старому заголовку теряет силу после смены темы."""
+        note = self.root / "Дневник.md"
+        quote = "Я реализовал этот сценарий."
+        original = f"# Журнал\n\n## Очередь фоновых задач\n\n{quote}\n"
+        note.write_text(original)
+        self.service.build(self.sources)
+        review = EvidenceReview(matches=(EvidenceQuote(
+            source=1, quote=quote, finding="implemented", stance="confirmed",
+        ),))
+        search = NoteSearch(self.service, self.sources, lambda _request: review)
+        question = SearchRequest(query="Реализовал ли я очередь фоновых задач?", history=True)
+        note.write_text("\n" + original)
+        shifted, = search.run(question).excerpts
+        self.assertEqual((shifted.start_line, shifted.end_line), (6, 6))
+        note.write_text(original.replace("Очередь фоновых задач", "Вход по SSO"))
+        changed = search.run(question)
+        self.assertEqual(changed.excerpts, ())
+        self.assertIn("после индексации", changed.detail)
 
     def test_refresh_and_search_refuse_another_root(self) -> None:
         """Проверяет сверку и поиск по индексу при смене корня хранилища."""

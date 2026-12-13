@@ -43,11 +43,17 @@ def build_application(settings: Settings) -> Iterator[Application]:
 
     def find_notes(request: SearchRequest) -> NoteSearchResult:
         """Ищет источники с тем же провайдером и хранилищем, что использует сверка."""
+        pending = worker.pending(exclude_path=request.exclude_path)
         try:
             with open_embedding_model(settings.embeddings, settings.ollama_base_url, timeout=8.0) as embeddings:
-                return NoteSearch(SemanticSearch(index, embeddings), sources, model.review_evidence).run(request)
+                result = NoteSearch(SemanticSearch(index, embeddings), sources, model.review_evidence).run(request)
         except IndexingError as error:
-            return NoteSearchResult(kind="unavailable", detail=str(error))
+            result = NoteSearchResult(kind="unavailable", detail=str(error))
+        if pending and result.kind != "needs_query":
+            notice = "Индекс ещё обновляется. Повтори поиск после сверки."
+            kind = "unavailable" if result.kind == "empty" else result.kind
+            return result.model_copy(update={"kind": kind, "detail": f"{notice} {result.detail}".rstrip()})
+        return result
 
     worker = IndexRefreshWorker(refresh_index)
 
@@ -60,7 +66,7 @@ def build_application(settings: Settings) -> Iterator[Application]:
         application = (
             Application.builder().token(settings.bot_token).post_init(on_start).build()
         )
-        journal = MessageJournal(database, settings.ideas_directory)
+        journal = MessageJournal(database, settings.ideas_directory, vault=settings.vault_path)
         repository = MarkdownRepository(settings.ideas_directory, journal)
         transcriber = WhisperTranscriber(settings.whisper_model_directory)
         workflow = IdeaWorkflow(repository, model, checkpointer=checkpointer, search=find_notes)

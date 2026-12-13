@@ -10,7 +10,9 @@ from unittest.mock import call, patch
 from urllib.parse import parse_qs, urlsplit
 
 from httpx import ConnectTimeout, ReadTimeout
+from langgraph.checkpoint.postgres import PostgresSaver
 from postgres_fixture import test_database
+from psycopg import OperationalError
 from telegram import CallbackQuery, ForceReply, Message, Update
 from telegram.constants import ParseMode
 from telegram.error import TimedOut
@@ -25,13 +27,14 @@ from idea_bot.repositories.postgres import PostgresDatabase
 from idea_bot.repositories.vector_index import PostgresVectorIndex
 from idea_bot.services.idea_workflow import IdeaWorkflow
 from idea_bot.services.idea_workflow import IntentDecision, IntentModelError, IntentRequest, RevisionResult
+from idea_bot.services.index_refresh import IndexRefreshWorker
 from idea_bot.services.note_search import (
     EvidenceQuote, EvidenceReview, NoteSearch, NoteSearchResult, SearchExcerpt, SearchFinding,
 )
 from idea_bot.services.ollama_intent import OllamaIdeaModel
 from idea_bot.services.ollama_embedding import OllamaEmbeddingModel
 from idea_bot.services.save_idea import TitleModelError, TitleRequest, TitleResult
-from idea_bot.services.semantic_search import EMBEDDING_DIMENSIONS, EmbeddingIdentity, SemanticSearch
+from idea_bot.services.semantic_search import EMBEDDING_DIMENSIONS, EmbeddingIdentity, IndexingError, SemanticSearch
 from idea_bot.services.transcribe_voice import TranscriptionError, WhisperTranscriber
 
 
@@ -67,7 +70,9 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.folder = root / "Заметки"
         self.folder.mkdir()
-        self.settings = Settings("123:test-token", 42, root, self.folder, self.enterContext(test_database()))
+        # pgvector может быть установлен в public, таблицы приложения создаются в схеме теста.
+        database_url = self.enterContext(test_database(include_public=True))
+        self.settings = Settings("123:test-token", 42, root, self.folder, database_url)
         self._running = AsyncExitStack()
         self.addAsyncCleanup(self._running.aclose)
         self.last_notice = 1000
@@ -860,8 +865,179 @@ class TelegramSaveIdeaTest(IsolatedAsyncioTestCase):
         note, = self.folder.iterdir()
         self.assertEqual(note.read_text(encoding="utf-8"), "Отдельная запись")
 
+    async def test_semantic_save_is_independent_of_open_or_closed_drafts(self) -> None:
+        """Одна явная просьба ведёт к записи в трёх контекстах."""
+        await self._check_save_command_context("Заведи отдельную заметку: Плавать каждую среду")
+
+    async def test_vault_save_is_independent_of_open_or_closed_drafts(self) -> None:
+        """Прямая просьба зафиксировать идею в Obsidian сохраняется и в ответе."""
+        await self._check_save_command_context("Зафиксируй в Obsidian: Плавать каждую среду")
+
+    async def _check_save_command_context(self, phrase: str) -> None:
+        """Проверяет одну команду до и после закрытия исходного черновика."""
+        self.classify.return_value = IntentDecision(intent="idea")
+        with (
+            patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+            patch.object(CallbackQuery, "answer"),
+            patch.object(CallbackQuery, "edit_message_reply_markup"),
+        ):
+            await self._process(130, "message", _message(130, "private", 42, "Свободная идея о расписании"))
+            notice = self.last_notice
+            cancel = reply.await_args.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data
+            self.classify.return_value = IntentDecision(intent="save", idea_text="Плавать каждую среду")
+            for number, parent in ((131, None), (132, notice), (134, notice)):
+                request = _message(number, "private", 42, phrase)
+                if parent is not None:
+                    request["reply_to_message"] = _bot_message(parent)
+                if number == 134:
+                    await self._click(133, notice, cancel)
+                await self._process(number, "message", request)
+                with self.subTest(message=number):
+                    self.assertIn("Сохранено", reply.await_args.args[0])
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
+        self.assertEqual({path.read_text() for path in self.folder.iterdir()}, {"Плавать каждую среду"})
+
+    async def test_search_reports_pending_index_after_save(self) -> None:
+        """Запрос между подтверждением записи и публикацией снимка сообщает о сверке."""
+        await self._check_pending_index(fail_first=False)
+
+    async def test_search_reports_pending_index_after_embedding_failure(self) -> None:
+        """После пропуска новой заметки удерживает предупреждение до следующей публикации."""
+        await self._check_pending_index(fail_first=True)
+
+    async def _check_pending_index(self, *, fail_first: bool) -> None:
+        """Удерживает успешный проход и проверяет поиск до и после публикации."""
+        sources = ObsidianRepository(self.settings.vault_path)
+        store = PostgresVectorIndex(PostgresDatabase(self.settings.database_url))
+        quote = "Проверил напоминания о рассылке."
+        vector = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+        first = Event()
+        publish = Event()
+        done = Event()
+        refresh = SemanticSearch.refresh
+        failed = False
+
+        def delayed(service, sources, *, should_stop=None):
+            if fail_first and not failed:
+                stats = refresh(service, sources, should_stop=should_stop)
+                self.assertIn("Имитация ошибки эмбеддингов", " ".join(stats.issues))
+                return stats
+            first.set()
+            publish.wait(timeout=5)
+            try:
+                return refresh(service, sources, should_stop=should_stop)
+            finally:
+                done.set()
+
+        def embed(texts):
+            nonlocal failed
+            if fail_first and not failed and any(quote in text for text in texts):
+                failed = True
+                raise IndexingError("Имитация ошибки эмбеддингов")
+            return [vector] * len(texts)
+
+        def review(request):
+            matches = tuple(
+                EvidenceQuote(source=item.source, quote=quote)
+                for item in request.candidates if quote in item.text
+            )
+            return EvidenceReview(matches=matches)
+
+        self.review_evidence.side_effect = review
+        try:
+            with (
+                patch.object(OllamaEmbeddingModel, "fingerprint", return_value=EmbeddingIdentity("ollama", "fixture")),
+                patch.object(OllamaEmbeddingModel, "embed", side_effect=embed),
+                patch.object(OllamaEmbeddingModel, "embed_query", return_value=vector),
+                patch.object(SemanticSearch, "refresh", new=delayed),
+                patch.object(Message, "reply_text", side_effect=self._new_notice) as reply,
+            ):
+                if fail_first:
+                    with patch("idea_bot.__main__.IndexRefreshWorker",
+                               side_effect=lambda run: IndexRefreshWorker(run, interval_seconds=0.02)):
+                        await self._restart()
+                model = OllamaEmbeddingModel("http://127.0.0.1:11434", "fixture")
+                try:
+                    await asyncio.to_thread(SemanticSearch(store, model).build, sources)
+                finally:
+                    model.close()
+                await self._process(135, "message", _message(135, "private", 42, f"Запиши идею: {quote}"))
+                self.assertIn("Сохранено", reply.await_args.args[0])
+                await self.application.post_init(self.application)
+                self.assertTrue(await asyncio.to_thread(first.wait, 2))
+                question = "Найди в заметках: напоминания о рассылке"
+                await self._process(136, "message", _message(136, "private", 42, question))
+                self.assertIn("индекс ещё обновляется", reply.await_args.args[0].lower())
+                publish.set()
+                self.assertTrue(await asyncio.to_thread(done.wait, 3))
+                await self._process(137, "message", _message(137, "private", 42, question))
+                self.assertIn(quote, reply.await_args.args[0])
+                self.assertNotIn("индекс ещё обновляется", reply.await_args.args[0].lower())
+        finally:
+            publish.set()
+
 
 class TelegramPollingTest(TestCase):
+    def test_retries_update_after_database_and_error_reply_fail(self) -> None:
+        """При сбое до контрольной точки и тайм-ауте ответа повторяет ту же команду."""
+        root = Path(self.enterContext(TemporaryDirectory()))
+        notes = root / "Заметки"
+        notes.mkdir()
+        settings = Settings("123:test-token", 42, root, notes, self.enterContext(test_database()))
+        application = self.enterContext(build_application(settings))
+        update = {"update_id": 41, "message": _message(21, "private", 42, "Запиши идею: Проверка тайм-аута")}
+        stop = asyncio.Event()
+        original_read = PostgresSaver.get_tuple
+        read_failed = False
+        sent = []
+
+        def read_checkpoint(saver, config):
+            nonlocal read_failed
+            if not read_failed:
+                read_failed = True
+                raise OperationalError("Временная недоступность PostgreSQL.")
+            return original_read(saver, config)
+
+        async def telegram_request(_request, *, url, request_data=None, **_kwargs):
+            method = url.rsplit("/", 1)[-1]
+            parameters = request_data.parameters if request_data else {}
+            if method == "getMe":
+                result = {"id": 123, "is_bot": True, "first_name": "Бот"}
+            elif method == "deleteWebhook":
+                result = True
+            elif method == "getUpdates":
+                if parameters.get("offset", 0) > update["update_id"]:
+                    stop.set()
+                    result = []
+                else:
+                    result = [update]
+            elif method == "sendMessage":
+                text = parameters["text"]
+                sent.append(text)
+                if len(sent) == 1:
+                    self.assertIn("Повторить запись", text)
+                    raise TimedOut
+                result = _message(101, "private", 42, text)
+            else:
+                self.fail(f"Неожиданный запрос к Telegram: {method}")
+            return 200, json.dumps({"ok": True, "result": result}).encode()
+
+        with (
+            patch.object(PostgresSaver, "get_tuple", new=read_checkpoint),
+            patch.object(HTTPXRequest, "do_request", new=telegram_request),
+            patch.object(IdeaWorkflow, "compare", return_value=NoteSearchResult(kind="empty")),
+            patch.object(SemanticSearch, "refresh", return_value=None),
+            patch.object(OllamaIdeaModel, "propose_title", return_value=TitleResult(title="…")),
+        ):
+            async def poll() -> None:
+                await asyncio.wait_for(poll_bot(application, stop), timeout=5)
+
+            asyncio.run(poll())
+
+        self.assertEqual(len(sent), 2)
+        self.assertIn("Сохранено", sent[-1])
+        self.assertEqual([path.name for path in notes.iterdir()], ["Проверка тайм-аута.md"])
+
     def test_startup_processes_pending_messages(self) -> None:
         """Имитирует две команды, которые ждут в очереди Telegram до запуска бота."""
         root = Path(self.enterContext(TemporaryDirectory()))

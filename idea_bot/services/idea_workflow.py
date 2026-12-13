@@ -26,9 +26,10 @@ _VOICE_COMMAND = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _EMPTY_SAVE_COMMAND = re.compile(
-    r"(?:запиши|сохрани|создай|заведи|добавь|оформи|сделай)\s+"
+    r"(?:(?:запиши|сохрани|создай|заведи|добавь|оформи|сделай)\s+"
     r"(?:(?:новую|отдельную|эту|мою)\s+)?(?:идею|заметку|запись)"
-    r"(?:\s+в\s+(?:obsidian|обсидиане?))?[\s.!?:…]*",
+    r"(?:\s+в\s+(?:obsidian|обсидиане?))?|"
+    r"(?:зафиксируй|занеси|запиши|сохрани)(?:те)?\s+в\s+(?:obsidian|обсидиане?))[\s.!?:…]*",
     re.IGNORECASE,
 )
 _EDIT_COMMAND = re.compile(
@@ -264,7 +265,13 @@ def explicit_search_query(text: str) -> str | None:
 def standalone_request(text: str, *, from_voice: bool) -> bool:
     """Распознаёт команду, которая должна пройти независимо от состояния черновика."""
     command = _VOICE_COMMAND if from_voice else _TEXT_COMMAND
-    return bool(command.match(text) or _EDIT_COMMAND.match(text) or explicit_search_query(text) is not None)
+    prefix, separator, _ = text.partition(":")
+    return bool(
+        command.match(text)
+        or (separator and _EMPTY_SAVE_COMMAND.fullmatch(prefix.strip()))
+        or _EDIT_COMMAND.match(text)
+        or explicit_search_query(text) is not None
+    )
 
 
 class IdeaWorkflow:

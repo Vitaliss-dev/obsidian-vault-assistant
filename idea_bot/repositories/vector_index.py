@@ -119,6 +119,15 @@ def _lock_index(connection: Connection) -> None:
         raise IndexingError("Индекс уже обновляется другим процессом.")
 
 
+def _hash_column(connection: Connection) -> tuple[bool] | None:
+    """Возвращает ограничение хеша, если столбец существует в текущем снимке."""
+    return connection.execute(
+        """SELECT attnotnull FROM pg_attribute
+           WHERE attrelid = 'obsidian_notes'::regclass
+             AND attname = 'content_sha256' AND NOT attisdropped"""
+    ).fetchone()
+
+
 def _read_index_identity(connection: Connection) -> tuple[EmbeddingIdentity, str | None]:
     """Возвращает версию модели и путь хранилища опубликованного индекса."""
     table, = connection.execute("SELECT to_regclass('obsidian_index_state')").fetchone()
@@ -344,11 +353,7 @@ class PostgresVectorIndex:
         with self._database.connect() as connection:
             _lock_index(connection)
             model, vault = _read_index_identity(connection)
-            column = connection.execute(
-                """SELECT attnotnull FROM pg_attribute
-                   WHERE attrelid = 'obsidian_notes'::regclass
-                     AND attname = 'content_sha256' AND NOT attisdropped"""
-            ).fetchone()
+            column = _hash_column(connection)
             if column is None or not column[0]:
                 raise IndexingError("В индексе ещё нет обязательных SHA-256. Перестрой индекс командой build.")
             hashes = dict(connection.execute("SELECT path, content_sha256 FROM obsidian_notes"))
@@ -396,6 +401,12 @@ class PostgresVectorIndex:
                 if rows and related_limit:
                     rows.extend(_related_rows(cursor, rows, embedding, related_limit, exclude_path))
 
+            hashes = {}
+            if rows and _hash_column(connection) is not None:
+                paths = list({row["path"] for row in rows})
+                hashes = dict(connection.execute(
+                    "SELECT path, content_sha256 FROM obsidian_notes WHERE path = ANY(%s)", (paths,),
+                ))
         return [
             SearchHit(
                 row["title"],
@@ -405,6 +416,7 @@ class PostgresVectorIndex:
                 ),
                 row["distance"],
                 row.get("related_from"),
+                hashes.get(row["path"]) or "",
             )
             for row in rows
         ]

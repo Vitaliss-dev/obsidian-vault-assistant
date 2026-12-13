@@ -7,7 +7,7 @@ from time import perf_counter
 from typing import Protocol
 
 from idea_bot.repositories.obsidian import MarkdownSource, VaultReadIssue
-from idea_bot.services.obsidian_scan import MarkdownSources, NoteChunk, ScannedNote, parse_markdown, scan_vault
+from idea_bot.services.obsidian_scan import MarkdownSources, NoteChunk, Property, ScannedNote, parse_markdown, scan_vault
 
 
 EMBEDDING_DIMENSIONS = 1024
@@ -95,6 +95,7 @@ class SearchHit:
     chunk: NoteChunk
     distance: float
     related_from: str | None = None
+    content_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +117,7 @@ class RefreshStats:
     issues: tuple[str, ...]
     scan_seconds: float
     embedding_seconds: float
+    incomplete_paths: frozenset[str] = frozenset()
 
 
 class IndexRefresh(Protocol):
@@ -208,6 +210,7 @@ class SemanticSearch:
                 if issue.reason == "nul" else f"Не удалось прочитать «{issue.path}»."
                 for issue in changes.issues
             ]
+            incomplete = {issue.path for issue in changes.issues}
             updated = 0
             embedding_seconds = 0.0
             checked_model = False
@@ -234,6 +237,7 @@ class SemanticSearch:
                     batch = _index_batch((result,), timed_embed)
                 except IndexingError as error:
                     issues.append(f"Не удалось обновить «{result.path}». {error}")
+                    incomplete.add(result.path)
                     if result.path not in snapshot.hashes:
                         failed_new_hashes.add(result.content_sha256)
                     continue
@@ -255,10 +259,12 @@ class SemanticSearch:
                 return None
             # Откладываем удаление только при совпадении байтов с возможным переносом.
             removed = {path for path in changes.removed if snapshot.hashes[path] not in failed_new_hashes}
+            incomplete.update(changes.removed - removed)
             if updated or removed or snapshot.vault is None:
                 refresh.publish(removed, vault=vault)
             return RefreshStats(
                 changes.scanned, updated, len(removed), tuple(issues), scan_seconds, embedding_seconds,
+                frozenset(incomplete),
             )
 
     def search(
@@ -300,6 +306,9 @@ def _index_batch(
     notes: tuple[ScannedNote, ...], embed: Callable[[list[str]], list[list[float]]]
 ) -> IndexBatch:
     """Вычисляет эмбеддинги фрагментов с контекстом заголовков."""
+    for note in notes:
+        if _contains_nul(note.properties):
+            raise IndexingError(f"В свойствах «{note.path}» обнаружен нулевой символ из YAML.")
     passages = ((note, chunk) for note in notes for chunk in note.chunks)
     indexed = []
     for part in batched(passages, _BATCH_SIZE):
@@ -310,6 +319,15 @@ def _index_batch(
         vectors = embed(texts)
         indexed.extend(IndexedChunk(chunk, vector) for (_, chunk), vector in zip(part, vectors, strict=True))
     return IndexBatch(notes, tuple(indexed))
+
+
+def _contains_nul(value: Property) -> bool:
+    """Проверяет строки и ключи свойств перед передачей JSON в PostgreSQL."""
+    if isinstance(value, str):
+        return "\0" in value
+    if isinstance(value, dict):
+        return any("\0" in key or _contains_nul(child) for key, child in value.items())
+    return any(_contains_nul(child) for child in value)
 
 
 def _find_changes(

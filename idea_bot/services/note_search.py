@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import PurePosixPath
 from textwrap import shorten
@@ -8,11 +8,14 @@ from typing import Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from idea_bot.services.semantic_search import IndexingError, SemanticSearch
+from idea_bot.repositories.obsidian import MarkdownSource, VaultReadIssue
+from idea_bot.services.obsidian_scan import ScannedNote, parse_markdown
+from idea_bot.services.semantic_search import IndexingError, SearchHit, SemanticSearch
 
 
 _NEWLINE = re.compile(r"\r\n|\n|\r")
 _SENTENCE_END = re.compile(r"[.!?](?=\s|$)|\r\n|\n|\r")
+_STALE_SOURCE = "Часть заметок изменилась после индексации. Проверь результат после сверки индекса."
 _WORD = re.compile(r"[^\W_]+")
 _REVIEW_CHARS = 400
 MAX_SEARCH_EXCERPTS = 3
@@ -64,6 +67,15 @@ _IMPLEMENTATION_PROOF = re.compile(
     r"доработал[аи]?|доделал[аи]?|завершил[аи]?|заверш[её]н[аоы]?|"
     r"запустил[аи]?|готов[аоы]?|работает)\b",
     re.IGNORECASE,
+)
+_CLAUSE_BOUNDARY = re.compile(
+    r"\s*(?:;\s*|,\s+(?:а|но|зато|однако|тогда как|и параллельно)\s+|"
+    rf"(?:,\s*|\s+и\s+)(?=(?:(?:уже|ещё|потом|отдельно)\s+)*(?:{_IMPLEMENTATION_PROOF.pattern}))"
+    r"|(?P<and>\s+и\s+))",
+    re.IGNORECASE,
+)
+_COMPARISON_ACTION = re.compile(
+    rf"(?:{_IMPLEMENTATION_PROOF.pattern}|\b(?:{'|'.join(_FINDING_VERBS.values())})\b)", re.IGNORECASE,
 )
 _OTHER_AUTHOR = re.compile(
     r"\b(?:коллег[аи]\w*|команд[аы]\w*|автор\w*|они|он[аи]?|партн[её]р\w*)\b", re.IGNORECASE,
@@ -170,12 +182,17 @@ class SearchSources(Protocol):
         """Проверяет, что источник по-прежнему есть в хранилище."""
         ...
 
+    def read_markdown(self, path: str) -> MarkdownSource | VaultReadIssue:
+        """Читает версию заметки на момент проверки цитаты."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class _VerifiedQuote:
     """Хранит проверенные координаты цитаты и оценку её содержания."""
 
     source: int
+    hit: SearchHit
     start: int
     end: int
     event_date: tuple[date, str] | None
@@ -242,11 +259,33 @@ class NoteSearch:
             return NoteSearchResult(kind="unavailable", detail=str(error))
 
         verified = []
+        current_sources: dict[str, MarkdownSource | VaultReadIssue] = {}
+        changed_notes: dict[str, ScannedNote] = {}
+        stale = False
         for match in review.matches:
             source = _quote_source(candidates, match, ignore_case=request.compare)
             if source is None:
                 continue
-            text = hits[source - 1].chunk.text
+            hit = hits[source - 1]
+            if hit.content_sha256 is not None:
+                path = hit.chunk.path
+                if path not in current_sources:
+                    current_sources[path] = self._sources.read_markdown(path)
+                current = current_sources[path]
+                if isinstance(current, VaultReadIssue):
+                    stale = True
+                    continue
+                if current.content_sha256 != hit.content_sha256:
+                    if path not in changed_notes:
+                        note, = parse_markdown((current,))
+                        assert isinstance(note, ScannedNote)
+                        changed_notes[path] = note
+                    live_hit = _relocate(hit, changed_notes[path], match.quote, ignore_case=request.compare)
+                    if live_hit is None:
+                        stale = True
+                        continue
+                    hit = live_hit
+            text = hit.chunk.text
             quote = _find_quote(text, match.quote, ignore_case=request.compare)
             if quote is None:
                 continue
@@ -259,10 +298,10 @@ class NoteSearch:
                 context = text[sentence_start:sentence_end]
                 if _UNCONFIRMED_EVENT.search(context):
                     continue
-                event_date = _event_date(context, candidates[source - 1])
+                event_date = _event_date(context, _current_candidate(candidates[source - 1], hit))
             finding = match.finding if history and not last_event else None
             if request.compare:
-                start, end = _sentence_bounds(text, quote)
+                start, end, bounded = _comparison_bounds(text, quote, query_terms)
                 context = text[start:end]
                 if _NO_OVERLAP.fullmatch(overlap):
                     continue
@@ -271,7 +310,8 @@ class NoteSearch:
                     if len(shared) < 2:
                         continue
                     overlap = context
-                finding, stance = _comparison_proof(context)
+                evidence = text[max(start, quote.start()):min(end, quote.end())]
+                finding, stance = _comparison_proof(context, evidence) if bounded else (None, "uncertain")
             elif finding is not None:
                 start, end = _sentence_bounds(text, quote)
                 context = text[start:end]
@@ -279,7 +319,7 @@ class NoteSearch:
                 if stance is None:
                     continue
             difference = _comparison_difference(match, query, text[start:end]) if request.compare else ""
-            verified.append(_VerifiedQuote(source, start, end, event_date, finding, stance, overlap, difference))
+            verified.append(_VerifiedQuote(source, hit, start, end, event_date, finding, stance, overlap, difference))
         conflicts: set[FindingKind] = set()
         if last_event:
             verified.sort(key=lambda item: item.event_date[0] if item.event_date else date.min, reverse=True)
@@ -287,7 +327,15 @@ class NoteSearch:
             positive = {item.finding for item in verified if item.finding is not None and item.stance == "confirmed"}
             negative = {item.finding for item in verified if item.finding is not None and item.stance == "denied"}
             conflicts = positive & negative
-            verified.sort(key=lambda item: item.finding not in conflicts or item.stance == "uncertain")
+            reserved = []
+            if not request.compare and conflicts:
+                first = next(item for item in verified if item.finding in conflicts and item.stance != "uncertain")
+                opposite = next(
+                    item for item in verified
+                    if item.finding == first.finding and item.stance not in (first.stance, "uncertain")
+                )
+                reserved = [first, opposite]
+            verified = reserved + [item for item in verified if item not in reserved]
 
         excerpts = []
         selected = {}
@@ -295,7 +343,7 @@ class NoteSearch:
         answer = None
         related = 0
         for item in verified:
-            hit = hits[item.source - 1]
+            hit = item.hit
             chunk = hit.chunk
             linked = hit.related_from is not None
             key = (chunk.path, None, "uncertain") if request.compare else (chunk.path, item.finding, item.stance)
@@ -311,7 +359,7 @@ class NoteSearch:
                 overlap=shorten(item.overlap, width=220, placeholder="…"),
                 difference=shorten(item.difference, width=220, placeholder="…"),
             ))
-            selected[item.source] = quote_text
+            selected[item.source] = (quote_text, hit)
             if answer is None and item.event_date is not None:
                 answer = item.event_date[1]
             used_sources.add(key)
@@ -325,18 +373,73 @@ class NoteSearch:
             and all(finding.status == "confirmed" for finding in findings)
         )
         if not last_event and can_answer and review.answer is not None and review.answer.source in selected:
-            candidate = candidates[review.answer.source - 1]
-            answer = _verified_answer(review.answer.text, selected[review.answer.source], candidate)
+            quote_text, hit = selected[review.answer.source]
+            candidate = _current_candidate(candidates[review.answer.source - 1], hit)
+            answer = _verified_answer(review.answer.text, quote_text, candidate)
+        details = [_STALE_SOURCE] if stale else []
         if not excerpts:
-            return NoteSearchResult(kind="empty")
-        detail = "В этих фрагментах не удалось подтвердить точную дату." if last_event and answer is None else ""
-        return NoteSearchResult(kind="found", excerpts=tuple(excerpts), answer=answer, detail=detail, findings=findings)
+            return NoteSearchResult(kind="empty", detail=" ".join(details))
+        if last_event and answer is None:
+            details.append("В этих фрагментах не удалось подтвердить точную дату.")
+        return NoteSearchResult(
+            kind="found", excerpts=tuple(excerpts), answer=answer, detail=" ".join(details), findings=findings,
+        )
 
 
-def _comparison_proof(sentence: str) -> tuple[FindingKind | None, EvidenceStance]:
+def _relocate(hit: SearchHit, note: ScannedNote, quote: str, *, ignore_case: bool) -> SearchHit | None:
+    """Переносит цитату, если сохранились её фрагмент и тема раздела."""
+    if note.title != hit.title:
+        return None
+    matches = []
+    for chunk in note.chunks:
+        match = _find_quote(chunk.text, quote, ignore_case=ignore_case)
+        if match is not None:
+            if _find_quote(chunk.text[match.end():], quote, ignore_case=ignore_case):
+                return None
+            matches.append(chunk)
+    if len(matches) != 1:
+        return None
+    chunk, = matches
+    if chunk.headings != hit.chunk.headings or hit.chunk.text.strip() not in chunk.text:
+        return None
+    return replace(hit, chunk=chunk, content_sha256=note.content_sha256)
+
+
+def _current_candidate(candidate: EvidenceCandidate, hit: SearchHit) -> EvidenceCandidate:
+    """Использует заголовки актуального фрагмента при проверке точной даты."""
+    return candidate.model_copy(update={"title": hit.title, "headings": hit.chunk.headings})
+
+
+def _comparison_bounds(text: str, quote: re.Match[str], terms: set[str]) -> tuple[int, int, bool]:
+    """Ограничивает доказательство частью предложения на сравниваемую тему."""
+    start, end = _sentence_bounds(text, quote)
+    clauses = []
+    left = start
+    for boundary in _CLAUSE_BOUNDARY.finditer(text, start, end):
+        if boundary["and"] is not None and not (
+            _COMPARISON_ACTION.search(text, left, boundary.start())
+            and _COMPARISON_ACTION.search(text, boundary.end(), end)
+        ):
+            continue
+        clauses.append((left, boundary.start()))
+        left = boundary.end()
+    clauses.append((left, end))
+    touched = [(left, right) for left, right in clauses if left < quote.end() and right > quote.start()]
+    if len(touched) == 1:
+        return (*touched[0], True)
+    scores = [
+        len({word[:4] for word in _WORD.findall(text[left:right].casefold())} & terms)
+        for left, right in touched
+    ]
+    if scores and (best := max(scores)) and scores.count(best) == 1:
+        return (*touched[scores.index(best)], True)
+    return start, end, False
+
+
+def _comparison_proof(sentence: str, quote: str) -> tuple[FindingKind | None, EvidenceStance]:
     """Ищет явное выполнение в том предложении, которое подтвердило совпадение."""
     proof = _IMPLEMENTATION_PROOF.search(sentence)
-    if proof is None or _OTHER_AUTHOR.search(sentence[:proof.start()]):
+    if proof is None or not _IMPLEMENTATION_PROOF.search(quote) or _OTHER_AUTHOR.search(sentence[:proof.start()]):
         return None, "uncertain"
     before = sentence[:proof.start()]
     if re.search(r"\bне\s+(?:(?:успел[аи]?|удалось)\s+)?$", before, re.IGNORECASE):
@@ -400,9 +503,9 @@ def _findings(
     for kind, evidence in grouped.items():
         confirmed = tuple(number for number, stance in evidence if stance == "confirmed")
         denied = tuple(number for number, stance in evidence if stance == "denied")
-        if kind in conflicts:
+        if kind in conflicts and confirmed and denied:
             findings.append(SearchFinding(kind=kind, status="conflicting", sources=tuple(sorted(confirmed + denied))))
-        elif confirmed or denied:
+        elif kind not in conflicts and (confirmed or denied):
             findings.append(SearchFinding(kind=kind, status="confirmed" if confirmed else "denied", sources=confirmed or denied))
         else:
             findings.append(SearchFinding(kind=kind, status="uncertain", sources=tuple(number for number, _ in evidence)))

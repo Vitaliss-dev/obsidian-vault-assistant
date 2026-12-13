@@ -137,6 +137,54 @@ class NoteSearchTest(TestCase):
         self.assertTrue(all(len(item.text) <= 400 for item in candidates))
         self.assertEqual(len(result.excerpts), 3)
 
+    def test_comparison_proof_stays_with_the_matching_clause(self) -> None:
+        """Реализация другой функции не доказывает реализацию сравниваемой идеи."""
+        text = "Я обсуждал очередь задач, а вход по SSO уже реализовал."
+        self.find.search.return_value = [
+            SearchHit("Заметка", NoteChunk("Заметка.md", (), text, 1, 1, 0, len(text)), 0.1),
+        ]
+        self.review.return_value = EvidenceReview(matches=(
+            EvidenceQuote(source=1, quote="Я обсуждал очередь задач", overlap="Очередь задач"),
+        ))
+        result = self.search.run(SearchRequest(query="Добавить очередь задач", compare=True))
+        excerpt, = result.excerpts
+        self.assertNotEqual((excerpt.finding, excerpt.stance), ("implemented", "confirmed"))
+        self.assertNotIn("SSO", excerpt.text)
+
+    def test_conflict_keeps_denial_when_it_is_ranked_fourth(self) -> None:
+        """Оставляет место отрицанию реализации после трёх подтверждений."""
+        texts = ["Реализовал очередь задач."] * 3 + ["Я ещё не реализовал очередь задач."]
+        self.find.search.return_value = [
+            SearchHit(str(index), NoteChunk(f"{index}.md", (), text, 1, 1, 0, len(text)), 0.1)
+            for index, text in enumerate(texts)
+        ]
+        self.review.return_value = EvidenceReview(matches=tuple(
+            EvidenceQuote(source=index, quote=text, finding="implemented", stance=stance)
+            for index, (text, stance) in enumerate(zip(texts, ("confirmed", "confirmed", "confirmed", "denied")), 1)
+        ))
+        result = self.search.run(SearchRequest(query="Реализовал ли я очередь задач?", history=True))
+        finding, = result.findings
+        self.assertEqual(finding.status, "conflicting")
+        self.assertEqual({result.excerpts[number - 1].stance for number in finding.sources}, {"confirmed", "denied"})
+        self.assertEqual(len(result.excerpts), 3)
+
+    def test_full_comparison_quote_keeps_conjoined_actions_with_their_topics(self) -> None:
+        """Полная цитата с «и» подтверждает только выполнение по нужной теме."""
+        quote = "Я обсуждал очередь задач и вход по SSO уже реализовал."
+        self.find.search.return_value = [
+            SearchHit("Заметка", NoteChunk("Заметка.md", (), quote, 1, 1, 0, len(quote)), 0.1),
+        ]
+        for query, overlap, expected in (
+            ("Добавить очередь задач", "Очередь задач", False),
+            ("Добавить вход по SSO", "Вход по SSO", True),
+        ):
+            with self.subTest(query=query):
+                self.review.return_value = EvidenceReview(matches=(
+                    EvidenceQuote(source=1, quote=quote, overlap=overlap, finding="discussed", stance="confirmed"),
+                ))
+                excerpt, = self.search.run(SearchRequest(query=query, compare=True)).excerpts
+                self.assertEqual((excerpt.finding, excerpt.stance) == ("implemented", "confirmed"), expected)
+
     def test_findings_distinguish_discussion_trial_use_and_implementation(self) -> None:
         """Привязывает каждое действие к своей цитате и не выводит реализацию из применения."""
         records = (

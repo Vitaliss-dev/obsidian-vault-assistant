@@ -1,3 +1,4 @@
+import os
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,98 @@ from idea_bot.services.obsidian_scan import NoteLink, ScannedNote, scan_vault
 
 
 class ObsidianScanTest(TestCase):
+    def test_short_append_preserves_utf8_and_retries_once(self) -> None:
+        """Прерывает запись внутри символа и повторяет тот же черновик."""
+        target = self._note("Заметка.md", "Исходный текст.\n")
+        repository = ObsidianRepository(self.root)
+        addition = repository.prepare_addition(target.name, "Дополнение.")
+        initial = target.read_bytes()
+        append = os.write
+
+        with patch("idea_bot.repositories.obsidian.os.write", side_effect=lambda fd, data: append(fd, data[:2])):
+            with self.assertRaises(OSError):
+                repository.apply_addition(addition)
+        self.assertEqual(target.read_bytes(), initial)
+        self.assertTrue(repository.apply_addition(addition))
+        self.assertTrue(repository.apply_addition(addition))
+        self.assertEqual(target.read_text(), "Исходный текст.\n\nДополнение.\n")
+
+    def test_short_append_preserves_an_external_edit(self) -> None:
+        """Сохраняет правку того же файла, сделанную перед короткой записью."""
+        target = self._note("Заметка.md", "Исходный текст.\n")
+        repository = ObsidianRepository(self.root)
+        addition = repository.prepare_addition(target.name, "Дополнение.")
+        append = os.write
+
+        def editor_before_short_write(fd, data):
+            target.write_text("Новая строка редактора.\n")
+            return append(fd, data[:2])
+
+        with patch("idea_bot.repositories.obsidian.os.write", side_effect=editor_before_short_write):
+            with self.assertRaises(OSError):
+                repository.apply_addition(addition)
+        self.assertEqual(target.read_text(), "Новая строка редактора.\n")
+        self.assertFalse(repository.apply_addition(addition))
+        updated = repository.prepare_addition(target.name, "Дополнение.")
+        self.assertTrue(repository.apply_addition(updated))
+        self.assertEqual(target.read_text(), "Новая строка редактора.\n\nДополнение.\n")
+
+    def test_append_rolls_back_after_editor_renames_note(self) -> None:
+        """Откатывает фрагмент после переименования в окне перед записью."""
+        target = self._note("Заметка.md", "Исходный текст.\n")
+        moved = self.root / "Перемещённая.md"
+        repository = ObsidianRepository(self.root)
+        addition = repository.prepare_addition(target.name, "Дополнение.")
+        append = os.write
+
+        def editor_before_append(fd, data):
+            target.rename(moved)
+            moved.write_text("Редактор также изменил текст.\n")
+            return append(fd, data)
+
+        with patch("idea_bot.repositories.obsidian.os.write", side_effect=editor_before_append):
+            self.assertFalse(repository.apply_addition(addition))
+        self.assertFalse(target.exists())
+        self.assertEqual(moved.read_text(), "Редактор также изменил текст.\n")
+
+    def test_append_preserves_an_edit_at_publication(self) -> None:
+        """Имитирует запись редактора сразу после последней проверки файла."""
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        target = root / "Заметка.md"
+        target.write_text("Исходный текст.\n")
+        repository = ObsidianRepository(root)
+        addition = repository.prepare_addition(target.name, "Подтверждённое дополнение.")
+        append = os.write
+
+        def editor_before_append(descriptor, content):
+            target.write_text("Правка из редактора.\n")
+            return append(descriptor, content)
+
+        with patch("idea_bot.repositories.obsidian.os.write", side_effect=editor_before_append) as write:
+            self.assertTrue(repository.apply_addition(addition))
+        write.assert_called_once()
+        self.assertEqual(target.read_text(), "Правка из редактора.\n\nПодтверждённое дополнение.\n")
+
+    def test_append_reports_conflict_when_editor_replaces_the_path_at_publication(self) -> None:
+        """При атомарной замене редактором сохраняется новая версия по видимому пути."""
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        target = root / "Заметка.md"
+        target.write_text("Исходный текст.\n")
+        repository = ObsidianRepository(root)
+        addition = repository.prepare_addition(target.name, "Подтверждённое дополнение.")
+        editor_version = root / "Правка.tmp"
+        editor_version.write_text("Новая версия редактора.\n")
+        append = os.write
+
+        def editor_before_append(descriptor, content):
+            editor_version.replace(target)
+            return append(descriptor, content)
+
+        with patch("idea_bot.repositories.obsidian.os.write", side_effect=editor_before_append) as write:
+            self.assertFalse(repository.apply_addition(addition))
+        write.assert_called_once()
+        self.assertEqual(target.read_text(), "Новая версия редактора.\n")
+
     def test_multiline_comments_do_not_affect_visible_metadata(self) -> None:
         """Исключает заголовки и ссылки комментария, сохраняя исходные строки."""
         text = "%%\r\n# Скрытое\r\n[[Скрытая ссылка]]\r\n%%\r\n# Видимое\r\n[[Источник]]\r\n"

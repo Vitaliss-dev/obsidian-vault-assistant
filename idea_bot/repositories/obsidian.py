@@ -1,12 +1,10 @@
 import os
 from collections.abc import Iterator
-from contextlib import suppress
 from dataclasses import dataclass
 from hashlib import sha256
 from os.path import normpath
 from pathlib import Path, PurePosixPath
-from stat import S_IMODE, S_ISREG
-from tempfile import NamedTemporaryFile
+from stat import S_ISREG
 from typing import Literal
 from urllib.parse import quote, urlencode
 from uuid import uuid4
@@ -14,7 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel
 
 
-_EXCLUDED_DIRECTORIES = {".git", ".obsidian", ".trash"}
+_EXCLUDED_DIRECTORIES = {".git", ".obsidian", ".trash", ".idea-bot"}
 
 
 def obsidian_uri(vault: Path, relative_path: str) -> str:
@@ -105,31 +103,74 @@ class ObsidianRepository:
         ).hexdigest() == addition.after
 
     def apply_addition(self, addition: NoteAddition) -> bool:
-        """Атомарно дописывает показанный текст, пока исходная версия совпадает."""
+        """Добавляет подтверждённый текст в конец открытого файла без его замены."""
         if not self.has_markdown(addition.path):
             return False
         target = self._root / addition.path
-        content = target.read_bytes()
-        current = sha256(content).hexdigest()
-        if current == addition.after:
-            return True
-        if current != addition.before:
+        try:
+            descriptor = os.open(target, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
             return False
-        mode = S_IMODE(target.stat().st_mode)
-        with NamedTemporaryFile(dir=target.parent, prefix=".idea-bot-", delete=False) as pending:
-            temporary = Path(pending.name)
+        with os.fdopen(descriptor, "rb") as note:
+            opened = os.fstat(descriptor)
+            if not S_ISREG(opened.st_mode):
+                return False
+            content = note.read()
+            current = sha256(content).hexdigest()
+            if not self._same_version(target, opened):
+                return False
+            if current != addition.before:
+                return current == addition.after
+            suffix = self._addition_bytes(content, addition.text)
+            # O_APPEND сохраняет правку до записи. Позиция дескриптора отмечает конец именно нашей операции.
+            written = os.write(descriptor, suffix)
+            end = os.lseek(descriptor, 0, os.SEEK_CUR)
             try:
-                pending.write(content + self._addition_bytes(content, addition.text))
-                os.fchmod(pending.fileno(), mode)
-                pending.flush()
-                os.fsync(pending.fileno())
-                if not self.has_markdown(addition.path) or sha256(target.read_bytes()).hexdigest() != current:
-                    return False
-                temporary.replace(target)
-                return True
-            finally:
-                with suppress(OSError):
-                    temporary.unlink(missing_ok=True)
+                if written != len(suffix):
+                    raise OSError("Не удалось полностью дописать фрагмент заметки.")
+                os.fsync(descriptor)
+                try:
+                    same_file = os.path.samestat(opened, target.stat(follow_symlinks=False))
+                except FileNotFoundError:
+                    same_file = False
+            except OSError:
+                self._rollback_append(descriptor, end, suffix[:written])
+                raise
+            if not same_file:
+                self._rollback_append(descriptor, end, suffix)
+            return same_file
+
+    @staticmethod
+    def _rollback_append(descriptor: int, end: int, written: bytes) -> None:
+        """Убирает только известный хвост, оставляя байты редактора нетронутыми."""
+        if not written:
+            return
+        start = end - len(written)
+        version = os.fstat(descriptor)
+        if (
+            version.st_size != end
+            or os.pread(descriptor, len(written), start) != written
+            or not ObsidianRepository._version_matches(version, os.fstat(descriptor))
+        ):
+            raise OSError("Не удалось безопасно откатить дополнение после параллельной правки.")
+        os.ftruncate(descriptor, start)
+        os.fsync(descriptor)
+
+    @staticmethod
+    def _same_version(path: Path, opened: os.stat_result) -> bool:
+        """Сверяет файл и метаданные версии перед добавлением текста."""
+        try:
+            current = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return ObsidianRepository._version_matches(opened, current)
+
+    @staticmethod
+    def _version_matches(opened: os.stat_result, current: os.stat_result) -> bool:
+        """Сравнивает идентичность, размер и признаки изменения файла."""
+        return os.path.samestat(opened, current) and (
+            opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns
+        ) == (current.st_size, current.st_mtime_ns, current.st_ctime_ns)
 
     @staticmethod
     def _addition_bytes(content: bytes, text: str) -> bytes:
@@ -171,13 +212,22 @@ class ObsidianRepository:
             if isinstance(path, VaultReadIssue):
                 yield path
                 continue
-            try:
-                content = (self._root / path).read_bytes()
-                if b"\0" in content:
-                    yield VaultReadIssue(path, "nul")
-                else:
-                    yield MarkdownSource(path, content.decode("utf-8-sig"), sha256(content).hexdigest())
-            except UnicodeDecodeError:
-                yield VaultReadIssue(path, "encoding")
-            except OSError:
-                yield VaultReadIssue(path, "read")
+            yield self._read_markdown(path)
+
+    def read_markdown(self, path: str) -> MarkdownSource | VaultReadIssue:
+        """Читает актуальный источник по безопасному относительному пути."""
+        if not self.has_markdown(path):
+            return VaultReadIssue(path, "read")
+        return self._read_markdown(path)
+
+    def _read_markdown(self, path: str) -> MarkdownSource | VaultReadIssue:
+        """Получает текст и хеш из одного чтения уже проверенного пути."""
+        try:
+            content = (self._root / path).read_bytes()
+            if b"\0" in content:
+                return VaultReadIssue(path, "nul")
+            return MarkdownSource(path, content.decode("utf-8-sig"), sha256(content).hexdigest())
+        except UnicodeDecodeError:
+            return VaultReadIssue(path, "encoding")
+        except OSError:
+            return VaultReadIssue(path, "read")

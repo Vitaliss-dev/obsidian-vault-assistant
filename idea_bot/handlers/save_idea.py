@@ -74,7 +74,9 @@ async def _reply_with_search(message: Message, result: NoteSearchResult) -> None
         )
         return
     if result.kind == "empty":
-        await _send_search_reply(message, "Не нашёл в заметках подтверждения по этому запросу.")
+        await _send_search_reply(message, (
+            f"Не нашёл в заметках подтверждения по этому запросу. {result.detail}".rstrip()
+        ))
         return
     if result.kind == "unavailable":
         await _send_search_reply(message, f"Поиск в Obsidian сейчас недоступен. {result.detail}".rstrip())
@@ -174,9 +176,15 @@ async def _show_similar(message: Message, result: NoteSearchResult, vault_name: 
 def save_idea_handlers(
     owner_id: int, workflow: IdeaWorkflow, transcriber: VoiceTranscriber, drafts: DraftService, *,
     journal: MessageJournal | None = None, vault: Path | None = None, vault_name: Path | None = None,
-    refresh: Callable[[], None] | None = None,
+    refresh: Callable[[str], None] | None = None,
 ) -> tuple[CommandHandler | MessageHandler | CallbackQueryHandler, ...]:
     """Возвращает обработчики поиска, идей, выбора под черновиком и повторной записи."""
+
+    def request_refresh(path: Path) -> None:
+        """Передаёт сверке относительный путь изменённой заметки."""
+        if refresh is not None:
+            relative = path.resolve().relative_to(vault.resolve()) if vault is not None and path.is_absolute() else path
+            refresh(relative.as_posix())
 
     async def reply_with_result(message: Message, result: IdeaReply, *, source_id: str | None = None) -> None:
         """Показывает результат графа в личном чате."""
@@ -195,21 +203,19 @@ def save_idea_handlers(
             markup = None
             if source_id is not None and journal is not None:
                 if await asyncio.to_thread(journal.creation_cancelled, source_id, vault=vault):
-                    if refresh is not None:
-                        refresh()
+                    request_refresh(result.path)
                     await message.reply_text("Создание этой заметки уже отменено.")
                     return
                 markup = InlineKeyboardMarkup([[
                     InlineKeyboardButton("Отменить создание", callback_data=f"undo:{source_id.rsplit(':', 1)[-1]}")
                 ]])
+            request_refresh(result.path)
             # Форматирование как код защищает имя файла от автоматической ссылки Telegram.
             await message.reply_text(
                 f"Сохранено: <code>{escape(result.path.name)}</code>",
                 parse_mode=ParseMode.HTML, reply_markup=markup,
             )
             _LOGGER.info("Сообщение %s обработано. Заметка сохранена.", message.message_id)
-            if refresh is not None:
-                refresh()
             if result.text and vault is not None and vault_name is not None:
                 exclude = result.path.resolve().relative_to(vault.resolve()).as_posix()
                 similar = await asyncio.to_thread(workflow.compare, result.text, exclude_path=exclude)
@@ -238,6 +244,8 @@ def save_idea_handlers(
                     reply += "\n\nПохожих заметок не найдено."
                 elif vault_name is not None:
                     await _show_similar(message, draft.similar, vault_name)
+                if draft.similar.detail:
+                    reply += f"\n\n{draft.similar.detail}"
             markup = _draft_buttons(draft_id, draft)
 
         # Короткие части помещаются в сообщение Telegram даже с эмодзи.
@@ -423,8 +431,7 @@ def save_idea_handlers(
     async def show_updated(notice: Message, path: Path | None) -> None:
         """Сообщает о дополнении и запускает фоновую сверку индекса."""
         assert path is not None
-        if refresh is not None:
-            refresh()
+        request_refresh(path)
         await notice.reply_text(f"Дополнено: <code>{escape(path.as_posix())}</code>", parse_mode=ParseMode.HTML)
 
     async def change_draft(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -495,6 +502,8 @@ def save_idea_handlers(
                 if vault_name is not None:
                     await _show_similar(notice, similar, vault_name)
                 text = "Что сделать с идеей?"
+            if similar.detail:
+                text = f"{text}\n\n{similar.detail}"
             await notice.reply_text(text, reply_markup=_draft_buttons(draft_id, draft))
 
     async def undo_creation(notice: Message, source_id: str | None, token: str | None = None) -> None:
@@ -519,8 +528,8 @@ def save_idea_handlers(
         elif result.kind == "cancelled":
             await notice.reply_text("Создание этой заметки уже отменено.")
         else:
-            if refresh is not None:
-                refresh()
+            assert result.path is not None
+            request_refresh(result.path)
             await notice.reply_text("Заметка перемещена в корзину Obsidian.")
 
     async def undo_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
